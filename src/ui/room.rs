@@ -164,6 +164,11 @@ pub struct RoomView {
     reply: Option<ReplyTarget>,
     typing_epoch: u64,
     stick_to_bottom: bool,
+    /// Scroll extent and offset at the last render. A changed extent with an
+    /// unchanged offset is layout (an image loaded); a changed offset is the
+    /// user scrolling.
+    last_max: Pixels,
+    last_offset: Pixels,
     /// Set while older messages load, to keep the reading position.
     anchor: Option<Pixels>,
     last_chat: Option<String>,
@@ -254,6 +259,8 @@ impl RoomView {
             reply: None,
             typing_epoch: 0,
             stick_to_bottom: true,
+            last_max: px(0.),
+            last_offset: px(0.),
             anchor: None,
             last_chat: None,
             editing: None,
@@ -1932,7 +1939,19 @@ impl RoomView {
                 handle.update(cx, |_, cx| cx.notify()).ok();
             });
         }
-        self.stick_to_bottom = self.distance_from_bottom() < px(24.);
+        // Only the user's own scrolling decides whether we follow the bottom.
+        // When content grows under us (images loading, a catch-up merge)
+        // while following, stay pinned to the newest message.
+        let (max, offset) = (self.scroll.max_offset().y, self.scroll.offset().y);
+        if offset != self.last_offset && max == self.last_max {
+            self.stick_to_bottom = self.distance_from_bottom() < px(24.);
+        } else if max != self.last_max && self.stick_to_bottom && self.anchor.is_none() {
+            self.scroll.scroll_to_bottom();
+            let handle = self.scroll.clone();
+            window.on_next_frame(move |_, _| handle.scroll_to_bottom());
+        }
+        self.last_max = max;
+        self.last_offset = self.scroll.offset().y;
 
         let mut rows: Vec<AnyElement> = Vec::with_capacity(messages.len() + 8);
         // A run is consecutive messages from one sender, same day, under 5 minutes apart.

@@ -53,19 +53,18 @@ pub enum ThemeMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotifySound {
+    /// `pinto` was a sung voice, removed; a saved choice of it plays this.
     #[default]
+    #[serde(alias = "pinto")]
     Chime,
     Pop,
     Bell,
     Bubble,
     DingDong,
-    /// A little sung "ปิน-โต", the product's name as a melody.
-    Pinto,
 }
 
 impl NotifySound {
-    pub const ALL: [Self; 6] = [
-        Self::Pinto,
+    pub const ALL: [Self; 5] = [
         Self::Chime,
         Self::Pop,
         Self::Bell,
@@ -80,7 +79,6 @@ impl NotifySound {
             Self::Bell => "ระฆัง",
             Self::Bubble => "ฟอง",
             Self::DingDong => "ดิงด่อง",
-            Self::Pinto => "ปินโต",
         }
     }
 }
