@@ -1180,7 +1180,7 @@ impl RoomView {
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.ink)
-                    .child("Pinto Chat"),
+                    .child("Pinto Desktop"),
             )
             .child(
                 div()

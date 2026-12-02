@@ -48,10 +48,10 @@ jobs:
       - name: Build Intel
         run: cargo build --release --locked --target x86_64-apple-darwin
 
-      - name: Bundle Pinto Chat.app
+      - name: Bundle Pinto Desktop.app
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          APP="dist/Pinto Chat.app"
+          APP="dist/Pinto Desktop.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           lipo -create -output "$APP/Contents/MacOS/pinto-chat" \
             target/aarch64-apple-darwin/release/pinto-chat \
@@ -62,8 +62,8 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleName</key><string>Pinto Chat</string>
-            <key>CFBundleDisplayName</key><string>Pinto Chat</string>
+            <key>CFBundleName</key><string>Pinto Desktop</string>
+            <key>CFBundleDisplayName</key><string>Pinto Desktop</string>
             <key>CFBundleIdentifier</key><string>com.pinto.chat-desktop</string>
             <key>CFBundleExecutable</key><string>pinto-chat</string>
             <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -107,8 +107,8 @@ jobs:
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/pinto-chat.exe "dist/Pinto Chat.exe"
-          Compress-Archive -Path "dist/Pinto Chat.exe" -DestinationPath "dist/pinto-chat-$version-windows-x64.zip"
+          Copy-Item target/release/pinto-chat.exe "dist/Pinto Desktop.exe"
+          Compress-Archive -Path "dist/Pinto Desktop.exe" -DestinationPath "dist/pinto-chat-$version-windows-x64.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -135,11 +135,11 @@ jobs:
           generate_release_notes: true
           body: |
             ### macOS
-            The app is not signed with an Apple Developer ID, so macOS blocks it the first time. Unzip it, move `Pinto Chat.app` to Applications, then run once:
+            The app is not signed with an Apple Developer ID, so macOS blocks it the first time. Unzip it, move `Pinto Desktop.app` to Applications, then run once:
 
             ```bash
-            xattr -dr com.apple.quarantine "/Applications/Pinto Chat.app"
+            xattr -dr com.apple.quarantine "/Applications/Pinto Desktop.app"
             ```
 
             ### Windows
-            Unzip and run `Pinto Chat.exe`. If SmartScreen warns about an unknown publisher, choose More info, then Run anyway.
+            Unzip and run `Pinto Desktop.exe`. If SmartScreen warns about an unknown publisher, choose More info, then Run anyway.

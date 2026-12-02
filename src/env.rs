@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-pub const APP_NAME: &str = "Pinto Chat Desktop";
+pub const APP_NAME: &str = "Pinto Desktop";
 pub const APP_IDENTIFIER: &str = "com.pinto.chat-desktop";
 pub const MAX_MESSAGE_LENGTH: usize = 1000;
 pub const TYPING_DEBOUNCE_MS: u64 = 800;

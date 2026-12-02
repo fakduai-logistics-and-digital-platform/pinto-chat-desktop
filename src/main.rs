@@ -1,4 +1,4 @@
-//! Pinto Chat Desktop, native build on GPUI Kit.
+//! Pinto Desktop, native build on GPUI Kit.
 
 // Release builds on Windows open no console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -77,7 +77,7 @@ fn main() {
         gpui_kit::init(cx);
         // Windows shows toast notifications only for an app with an
         // AppUserModelID; on macOS the bundle identifier plays that role.
-        cx.set_app_identity(env::APP_IDENTIFIER, "Pinto Chat");
+        cx.set_app_identity(env::APP_IDENTIFIER, "Pinto Desktop");
         if let Err(e) = cx
             .text_system()
             .add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())

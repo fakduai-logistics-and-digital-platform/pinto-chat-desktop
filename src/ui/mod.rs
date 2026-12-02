@@ -164,9 +164,10 @@ impl PintoApp {
                 title,
                 body,
             } => {
-                // Window in the background: the macOS notification centre (needs
-                // the .app bundle). In front: a banner inside the window, since the
-                // message is for a chat that is not open. Either one opens the chat.
+                // Always posted to the OS notification centre (macOS needs the .app
+                // bundle; Windows needs the AppUserModelID set in main). With the
+                // window in front, a banner shows inside it too, since the message
+                // is for a chat that is not open. Clicking either opens the chat.
                 let store = self.store.clone();
                 let id = chat_id.clone();
                 let note = Notification::new()
@@ -180,13 +181,13 @@ impl PintoApp {
                 log::debug!(
                     "notify chat {chat_id}: {}",
                     if window.is_window_active() {
-                        "in-app banner"
+                        "in-app banner + system"
                     } else {
                         "system"
                     }
                 );
                 let note = if window.is_window_active() {
-                    note.placement(Anchor::TopRight)
+                    note.placement(Anchor::TopRight).in_app_and_system()
                 } else {
                     note.system()
                 };

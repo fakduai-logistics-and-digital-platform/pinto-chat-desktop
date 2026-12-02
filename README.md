@@ -1,4 +1,4 @@
-# Pinto Chat Desktop (GPUI)
+# Pinto Desktop (GPUI)
 
 Native rewrite of the Tauri + Vue app on [GPUI Kit](https://gpui-kit.com)
 (`gpui-kit` 0.10: GPUI, GPUI Base, GPUI Component). One Rust binary, no web view.
@@ -38,13 +38,13 @@ PINTO_PREVIEW=settings cargo run    # settings page
 
 GitHub Actions builds every push to `main` (files under the run's Artifacts) and every `v*` tag (files on the Release page).
 
-**macOS:** the app is not signed with an Apple Developer ID, so macOS blocks it the first time ("damaged" or "unidentified developer"). Unzip it, move `Pinto Chat.app` to Applications, then clear the quarantine flag once:
+**macOS:** the app is not signed with an Apple Developer ID, so macOS blocks it the first time ("damaged" or "unidentified developer"). Unzip it, move `Pinto Desktop.app` to Applications, then clear the quarantine flag once:
 
 ```bash
-xattr -dr com.apple.quarantine "/Applications/Pinto Chat.app"
+xattr -dr com.apple.quarantine "/Applications/Pinto Desktop.app"
 ```
 
-**Windows:** unzip and run `Pinto Chat.exe`. SmartScreen may warn about an unknown publisher; choose More info, then Run anyway.
+**Windows:** unzip and run `Pinto Desktop.exe`. SmartScreen may warn about an unknown publisher; choose More info, then Run anyway.
 
 ## Layout
 

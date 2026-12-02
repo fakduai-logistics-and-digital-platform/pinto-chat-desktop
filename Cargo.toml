@@ -2,7 +2,7 @@
 name = "pinto-chat"
 version = "0.1.0"
 edition = "2024"
-description = "Pinto Chat Desktop, native GPUI build"
+description = "Pinto Desktop, native GPUI build"
 publish = false
 
 [[bin]]

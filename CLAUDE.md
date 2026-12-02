@@ -30,7 +30,7 @@ PINTO_PREVIEW=settings cargo run    # settings page
 
 ## Project Architecture
 
-**Pinto Chat Desktop** is a local-first, realtime chat app: one native Rust binary built on **GPUI Kit** (`gpui-kit` 0.10 = GPUI + GPUI Base + GPUI Component), SQLite for local data, WebSocket for realtime. It replaced an earlier Tauri + Vue build (still in git history before the move).
+**Pinto Desktop** is a local-first, realtime chat app: one native Rust binary built on **GPUI Kit** (`gpui-kit` 0.10 = GPUI + GPUI Base + GPUI Component), SQLite for local data, WebSocket for realtime. It replaced an earlier Tauri + Vue build (still in git history before the move).
 
 ### Stack
 - **UI**: `gpui-kit` (`use gpui_kit::*;` is GPUI; components under `gpui_kit::component`, Lucide icons via `gpui_kit::assets::IconName`)
@@ -121,7 +121,7 @@ Remote avatars and image messages are fetched by `Store::image(url, cx)` (bytes 
 
 **Add a screen**: view in `src/ui/`, add a variant to `Screen` in `ui/mod.rs`, navigate via an event the root subscribes to.
 
-**Notifications**: `Store::on_new_message` emits `StoreEvent::Notify { chat_id, title, body }` for messages from others unless the chat is open with the window in front (muted chats only when you are @mentioned). The root view (`ui/mod.rs`) shows a system notification when the window is in the background and an in-window banner otherwise; both open the chat on click. `PINTO_PREVIEW=room-notify scripts/dev-app.sh` posts a fake group message every 8 s to try it.
+**Notifications**: `Store::on_new_message` emits `StoreEvent::Notify { chat_id, title, body }` for messages from others unless the chat is open with the window in front (muted chats only when you are @mentioned). The root view (`ui/mod.rs`) always posts it to the OS notification centre, and with the window in front also shows a banner inside it; both open the chat on click. `PINTO_PREVIEW=room-notify scripts/dev-app.sh` posts a fake group message every 8 s to try it.
 
 **System tray** (`src/tray.rs`, macOS and Windows via `tray-icon`): the vector logo `assets/icons/tray.svg` rendered with `resvg` (macOS: black template from the letter layer, recoloured by the menu bar; Windows: full colour), with the unread count (menu bar title on macOS, tooltip on Windows), a menu with open, up to 5 unread chats, a notifications toggle and quit. Closing the window keeps the app running (hidden on macOS, minimized on Windows) when `settings.close_to_tray` is on; the Dock icon or tray brings it back. `cx.set_app_identity` in `main.rs` gives Windows the AppUserModelID its toasts need.
 
@@ -139,7 +139,7 @@ Remote avatars and image messages are fetched by `Store::image(url, cx)` (bytes 
 - Composer is single-line (Enter sends).
 - E2EE: a message sent before this install registered as a device stays locked ("ข้อความที่เข้ารหัส"): its room key never reached it. The phone forwards older keys to a new device of the same user when it next starts; otherwise only the sender re-sharing the key opens it. A new message can show locked for a moment (and its notification says so) until the inbox read that follows `e2ee:to_device` finishes.
 - E2EE keys are sealed with a key file next to them, not the OS keychain; decrypted text is stored in SQLite as plain text.
-- macOS system notifications only work from an `.app` bundle (`UserNotifications` is off under `cargo run`). Use `scripts/dev-app.sh` to run the debug build as `Pinto Chat Dev.app`; the first notification asks for permission.
+- macOS system notifications only work from an `.app` bundle (`UserNotifications` is off under `cargo run`). Use `scripts/dev-app.sh` to run the debug build as `Pinto Desktop Dev.app`; the first notification asks for permission.
 - No sync conflict resolution (last write wins), no encryption at rest, no message search.
 - Local-only (this device, no sync): wallpaper, media/files/links panel, chat export, "delete for me".
 - Not built yet: groups (create, info, members, roles, invite links), server media gallery, multi-select, jump to date, video/GIF/link cards, bot generating state, streaks.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wraps the debug build in "Pinto Chat Dev.app" so macOS system notifications
+# Wraps the debug build in "Pinto Desktop Dev.app" so macOS system notifications
 # work locally (UserNotifications is disabled outside an app bundle), then
 # opens it. Extra environment (PINTO_PREVIEW=..., RUST_LOG=...) is passed on.
 #   scripts/dev-app.sh
@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cargo build
-APP="target/debug/Pinto Chat Dev.app"
+APP="target/debug/Pinto Desktop Dev.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/debug/pinto-chat "$APP/Contents/MacOS/pinto-chat"
@@ -18,7 +18,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Pinto Chat Dev</string>
+  <key>CFBundleName</key><string>Pinto Desktop Dev</string>
   <key>CFBundleIdentifier</key><string>com.pinto.chat-desktop.dev</string>
   <key>CFBundleExecutable</key><string>pinto-chat</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>

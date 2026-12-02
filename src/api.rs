@@ -135,7 +135,7 @@ pub struct Api {
 }
 
 const USER_AGENT: &str = concat!("PintoChatDesktop/", env!("CARGO_PKG_VERSION"));
-const DEVICE_NAME: &str = "Pinto Chat Desktop";
+const DEVICE_NAME: &str = "Pinto Desktop";
 /// The spec allows `ios`, `android` or `web`; the desktop app is the web client.
 const DEVICE_PLATFORM: &str = "web";
 
