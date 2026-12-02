@@ -31,6 +31,8 @@ use crate::{
 /// Auto-resend only what was written recently and has not kept failing.
 const OUTBOX_MAX_AGE_HOURS: i64 = 24;
 const OUTBOX_MAX_AUTO_RETRIES: i64 = 5;
+/// Messages older than this when they arrive (a replayed queue) do not notify.
+const NOTIFY_MAX_AGE_MINUTES: i64 = 5;
 /// v2 events remembered for de-duplication.
 const SEEN_EVENTS: usize = 500;
 /// How often presence is asked for the people in the chat list.
@@ -52,6 +54,7 @@ pub enum StoreEvent {
     Toast(SharedString),
     /// A message arrived for a chat that is not open.
     Notify {
+        chat_id: String,
         title: String,
         body: String,
     },
@@ -62,7 +65,8 @@ pub enum StoreEvent {
 #[derive(Clone)]
 pub enum RemoteImage {
     Loading,
-    Ready(Arc<Image>),
+    /// The image and its pixel size, when the header could be read.
+    Ready(Arc<Image>, Option<(u32, u32)>),
     Failed,
 }
 
@@ -117,6 +121,11 @@ pub struct Store {
     seen_events: VecDeque<String>,
     seen_set: HashSet<String>,
     presence_started: bool,
+    /// Wide layout only: the chat list is folded away to give the room the space.
+    pub list_collapsed: bool,
+    /// The app window has focus. A message in the open chat only counts as
+    /// read (and skips the notification) while the window is in front.
+    window_active: bool,
     images: HashMap<String, RemoteImage>,
     search_epoch: u64,
 }
@@ -189,6 +198,8 @@ impl Store {
             seen_events: VecDeque::new(),
             seen_set: HashSet::new(),
             presence_started: false,
+            window_active: true,
+            list_collapsed: false,
             images: HashMap::new(),
             search_epoch: 0,
         };
@@ -501,6 +512,15 @@ impl Store {
         if let Some(m) = msgs.iter_mut().find(|m| m.message_id == "m6") {
             m.add_reader("u-ploy", &at(20));
         }
+        if let Some(m) = msgs.iter_mut().find(|m| m.message_id == "m8") {
+            m.content = Some(
+                "<!--note_reply:n1:u-ploy:%E0%B8%A7%E0%B8%B1%E0%B8%99%E0%B8%99%E0%B8%B5%E0%B9%89%E0%B8%9B%E0%B8%A3%E0%B8%B0%E0%B8%8A%E0%B8%B8%E0%B8%A1%E0%B8%97%E0%B8%B1%E0%B9%89%E0%B8%87%E0%B8%A7%E0%B8%B1%E0%B8%99-->❤️".into(),
+            );
+        }
+        if let Some(m) = msgs.iter_mut().find(|m| m.message_id == "m10") {
+            m.mark_unsent();
+            m.status = MessageStatus::Sent;
+        }
         if let Some(m) = msgs.iter_mut().find(|m| m.message_id == "m9") {
             m.patch_raw(|o| {
                 o.insert(
@@ -554,6 +574,30 @@ impl Store {
         self.selected_chat = mode.contains("room").then(|| "c1".to_string());
         if mode.contains("dark") {
             self.settings.theme = crate::persist::ThemeMode::Dark;
+        }
+        // `notify`: a message arrives in the group chat every 8 s, through the
+        // same path as a WebSocket frame, to check banners and system notifications.
+        if mode.contains("notify") {
+            cx.spawn(async move |this, cx| {
+                for i in 1.. {
+                    cx.background_executor().timer(Duration::from_secs(8)).await;
+                    let frame = serde_json::json!({
+                        "message_id": format!("demo-{i}"), "chat_id": "c2", "sender_id": "u-dao",
+                        "sender": {"name": "ดาวเรือง ทองดี"}, "message_type": "text",
+                        "content": format!("รถคันที่ {i} ออกจากคลังแล้ว"),
+                        "created_at": crate::models::now_iso(),
+                    });
+                    if this
+                        .update(cx, |this, cx| {
+                            this.on_frame("chat.message.created", &frame, cx)
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+            .detach();
         }
         cx.emit(StoreEvent::SignedIn);
         cx.notify();
@@ -707,6 +751,19 @@ impl Store {
         self.selected_chat
             .as_deref()
             .and_then(|id| self.chats.get(id))
+    }
+
+    /// Chats with unread messages, newest first, ignoring the list's filter
+    /// and search (for the tray menu).
+    pub fn unread_chats(&self) -> Vec<Chat> {
+        let mut list: Vec<Chat> = self
+            .chats
+            .values()
+            .filter(|c| !c.is_deleted && c.unread_count > 0)
+            .cloned()
+            .collect();
+        list.sort_by_key(|c| std::cmp::Reverse(c.sort_time()));
+        list
     }
 
     pub fn total_unread(&self) -> i64 {
@@ -1238,6 +1295,7 @@ impl Store {
         self.is_self(m)
             && m.message_type == MessageType::Text
             && !m.unsent()
+            && !m.encrypted()
             && matches!(
                 m.status,
                 MessageStatus::Sent | MessageStatus::Delivered | MessageStatus::Read
@@ -1403,6 +1461,23 @@ impl Store {
     }
 
     // ---- presence -------------------------------------------------------
+
+    pub fn toggle_list(&mut self, cx: &mut Context<Self>) {
+        self.list_collapsed = !self.list_collapsed;
+        cx.notify();
+    }
+
+    /// Called by the root view when the window gains or loses focus.
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        if active && let Some(id) = self.selected_chat.clone() {
+            self.mark_read(&id, cx);
+            cx.notify();
+        }
+    }
 
     pub fn is_online(&self, user_id: &str) -> bool {
         self.online.get(user_id).copied().unwrap_or(false)
@@ -1623,7 +1698,7 @@ impl Store {
         Some(ReplyTarget {
             message_id: m.message_id.clone(),
             sender_name: self.sender_name(&m),
-            content: m.text().to_string(),
+            content: crate::models::preview_text(m.text()),
         })
     }
 
@@ -1640,11 +1715,32 @@ impl Store {
         }
         m.sender()
             .name
+            .or_else(|| Some(self.member(m)?.display_name().to_string()))
             .or_else(|| {
                 let chat = self.chats.get(&m.chat_id)?;
                 (chat.chat_type == ChatType::Direct).then(|| chat.display_name().to_string())
             })
             .unwrap_or_else(|| "ไม่ทราบชื่อ".into())
+    }
+
+    /// The sender's avatar: from the message, else the chat's member list,
+    /// else (one-to-one) the chat's own picture.
+    pub fn sender_avatar(&self, m: &Message) -> Option<String> {
+        m.sender()
+            .avatar_url
+            .or_else(|| self.member(m)?.profile_image.clone())
+            .or_else(|| {
+                let chat = self.chats.get(&m.chat_id)?;
+                (chat.chat_type == ChatType::Direct)
+                    .then(|| chat.avatar_url.clone())
+                    .flatten()
+            })
+    }
+
+    /// The message's sender among the chat members loaded with the details.
+    fn member(&self, m: &Message) -> Option<&UserProfile> {
+        let id = m.sender_id.as_deref()?;
+        self.members(&m.chat_id).iter().find(|u| u.user_id == id)
     }
 
     /// Local rows first; only an empty cache goes to the API.
@@ -1660,6 +1756,8 @@ impl Store {
                 .insert(chat_id.to_string(), local.into_iter().rev().collect());
             cx.emit(StoreEvent::MessagesAppended);
             cx.notify();
+            // The cache may be behind: fetch what arrived while the app was closed.
+            self.catch_up(chat_id, cx);
             return;
         }
         self.messages_loading = true;
@@ -1697,7 +1795,94 @@ impl Store {
                     }
                     Err(e) => cx.emit(StoreEvent::Toast(format!("โหลดข้อความไม่สำเร็จ: {e}").into())),
                 }
+                // The legacy endpoint only has the old store's history.
+                this.catch_up(&id, cx);
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fetches every message after the newest `sequence_id` this device has
+    /// (`GET /v1/chats/{id}/sync`, 100 a page, at most 10 pages), so a chat
+    /// opened after time away shows what arrived meanwhile. Quiet: no unread
+    /// bump and no notification, the chat is open.
+    fn catch_up(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if Self::preview() {
+            return;
+        }
+        let since = self
+            .db()
+            .and_then(|db| db.max_sequence(chat_id).ok().flatten())
+            .unwrap_or(0);
+        let api = self.api.clone();
+        let chat = chat_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let id = chat.clone();
+            let result = cx
+                .background_spawn(async move {
+                    let mut all = Vec::new();
+                    let mut from = since;
+                    for _ in 0..10 {
+                        let (rows, more) = api.sync(&id, from, 100)?;
+                        let last = rows
+                            .iter()
+                            .filter_map(|r| r.get("sequence_id").and_then(Value::as_i64))
+                            .max();
+                        all.extend(rows);
+                        match last {
+                            Some(l) if more && l > from => from = l,
+                            _ => break,
+                        }
+                    }
+                    Ok::<_, ApiError>(all)
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(rows) if !rows.is_empty() => {
+                    let mut added = false;
+                    let mut newest: Option<Message> = None;
+                    for raw in &rows {
+                        let mut m = Message::from_value(raw);
+                        if m.chat_id.is_empty() {
+                            m.chat_id = chat.clone();
+                        }
+                        if let Some(db) = this.db() {
+                            let _ = db.upsert_message(&m);
+                        }
+                        if newest.as_ref().is_none_or(|n| {
+                            crate::models::parse_time(&m.created_at)
+                                >= crate::models::parse_time(&n.created_at)
+                        }) {
+                            newest = Some(m.clone());
+                        }
+                        added |= this.push_message(m);
+                    }
+                    if added {
+                        if let Some(list) = this.messages.get_mut(&chat) {
+                            list.sort_by_key(|m| {
+                                (crate::models::parse_time(&m.created_at), m.sequence_id)
+                            });
+                        }
+                        cx.emit(StoreEvent::MessagesAppended);
+                    }
+                    if let Some(m) = newest {
+                        let preview = crate::models::preview_text(m.text());
+                        let newer = this.chats.get(&chat).is_none_or(|c| {
+                            c.last_message_at.as_deref().is_none_or(|at| {
+                                crate::models::parse_time(&m.created_at)
+                                    >= crate::models::parse_time(at)
+                            })
+                        });
+                        if newer {
+                            this.touch_chat(&chat, &m.message_id, &preview, &m.created_at);
+                        }
+                    }
+                    cx.notify();
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("catch up {chat}: {e}"),
             })
             .ok();
         })
@@ -2074,11 +2259,15 @@ impl Store {
                         });
                     }
                     Err(e) => {
+                        // Nothing to retry from (the file is not kept), so the
+                        // placeholder goes instead of staying as a dead bubble.
                         if let Some(db) = this.db() {
-                            let _ = db.update_message_status(&temp_id, MessageStatus::Failed);
+                            let _ = db.mark_message_deleted(&temp_id);
                         }
-                        this.replace_message(&chat, &temp_id, |m| m.status = MessageStatus::Failed);
-                        cx.emit(StoreEvent::Toast(format!("ส่งไฟล์ไม่สำเร็จ: {e}").into()));
+                        if let Some(list) = this.messages.get_mut(&chat) {
+                            list.retain(|m| m.message_id != temp_id);
+                        }
+                        cx.emit(StoreEvent::Toast(format!("ส่งรูปไม่สำเร็จ: {e}").into()));
                     }
                 }
                 cx.notify();
@@ -2280,10 +2469,17 @@ impl Store {
                     return; // I read it on another device
                 }
                 let at = str_of("created_at").unwrap_or_else(crate::models::now_iso);
+                // Read up to the named message, or up to the moment of reading:
+                // never mark a message sent after the reader's read-all.
+                let cutoff = str_of("message_id")
+                    .and_then(|id| self.find_message(&chat_id, &id))
+                    .map(|m| crate::models::parse_time(&m.created_at))
+                    .unwrap_or_else(|| crate::models::parse_time(&at));
                 let mine: Vec<String> = self
                     .messages(&chat_id)
                     .iter()
                     .filter(|m| self.is_self(m))
+                    .filter(|m| crate::models::parse_time(&m.created_at) <= cutoff)
                     .map(|m| m.message_id.clone())
                     .collect();
                 for id in mine {
@@ -2440,6 +2636,12 @@ impl Store {
         {
             self.repair(&msg.chat_id, last + 1, seq - 1, cx);
         }
+        // After a reconnect the server replays its queue, and a message can
+        // arrive both as v1 and v2: only a row SQLite has never seen is new.
+        let known = self
+            .db()
+            .and_then(|db| db.message(&msg.message_id).ok().flatten())
+            .is_some();
         if let Some(db) = self.db() {
             let _ = db.upsert_message(&msg);
         }
@@ -2447,15 +2649,24 @@ impl Store {
         let preview = if msg.forwarded() && msg.text().is_empty() {
             "ส่งต่อข้อความ".to_string()
         } else {
-            msg.text().to_string()
+            crate::models::preview_text(msg.text())
         };
-        self.touch_chat(&msg.chat_id, &msg.message_id, &preview, &msg.created_at);
+        // A replayed older message must not move the list preview backwards.
+        let newer = self.chats.get(&msg.chat_id).is_none_or(|c| {
+            c.last_message_at.as_deref().is_none_or(|at| {
+                crate::models::parse_time(&msg.created_at) >= crate::models::parse_time(at)
+            })
+        });
+        if newer {
+            self.touch_chat(&msg.chat_id, &msg.message_id, &preview, &msg.created_at);
+        }
         self.set_typing(&msg.chat_id, false, cx);
-        let added = self.push_message(msg.clone());
-        if open {
-            if added {
-                cx.emit(StoreEvent::MessagesAppended);
-            }
+        let added = self.push_message(msg.clone()) && !known;
+        if open && added {
+            cx.emit(StoreEvent::MessagesAppended);
+        }
+        // Reading it needs the chat open AND the window in front.
+        if open && self.window_active {
             self.mark_read(&msg.chat_id, cx);
         } else if !own && added {
             let unread = self
@@ -2479,18 +2690,30 @@ impl Store {
                     .and_then(Value::as_array)
                     .is_some_and(|l| l.iter().any(|x| x.as_str() == Some(&u.user_id)))
             });
-            if self.settings.notifications_enabled && (!muted || mentioned) {
-                let title = self
-                    .chats
-                    .get(&msg.chat_id)
+            // Catch-up after being offline fills the unread count but stays quiet.
+            let recent = chrono::Utc::now() - crate::models::parse_time(&msg.created_at)
+                < chrono::Duration::minutes(NOTIFY_MAX_AGE_MINUTES);
+            if recent && self.settings.notifications_enabled && (!muted || mentioned) {
+                let chat = self.chats.get(&msg.chat_id);
+                let title = chat
                     .map(|c| c.display_name().to_string())
                     .unwrap_or_else(|| "ข้อความใหม่".into());
-                let body = if self.settings.show_preview {
-                    msg.content.clone().unwrap_or_else(|| "ส่งไฟล์".into())
+                let group = chat.is_some_and(|c| c.chat_type == ChatType::Group);
+                let body = if !self.settings.show_preview {
+                    "ข้อความใหม่".to_string()
                 } else {
-                    "ข้อความใหม่".into()
+                    let what = notification_text(&msg);
+                    if group {
+                        format!("{}: {what}", self.sender_name(&msg))
+                    } else {
+                        what
+                    }
                 };
-                cx.emit(StoreEvent::Notify { title, body });
+                cx.emit(StoreEvent::Notify {
+                    chat_id: msg.chat_id.clone(),
+                    title,
+                    body,
+                });
             }
         }
         cx.notify();
@@ -2498,10 +2721,18 @@ impl Store {
 
     // ---- images ---------------------------------------------------------
 
+    /// Pixel size of a loaded image, read from its header.
+    pub fn image_size(&self, url: &str) -> Option<(u32, u32)> {
+        match self.images.get(url) {
+            Some(RemoteImage::Ready(_, dims)) => *dims,
+            _ => None,
+        }
+    }
+
     /// Avatars and image messages. Returns `None` until the bytes arrive.
     pub fn image(&mut self, url: &str, cx: &mut Context<Self>) -> Option<Arc<Image>> {
         match self.images.get(url) {
-            Some(RemoteImage::Ready(img)) => return Some(img.clone()),
+            Some(RemoteImage::Ready(img, _)) => return Some(img.clone()),
             Some(_) => return None,
             None => {}
         }
@@ -2516,7 +2747,8 @@ impl Store {
             this.update(cx, |this, cx| {
                 let state = match result.ok().and_then(|bytes| Some((sniff(&bytes)?, bytes))) {
                     Some((format, bytes)) => {
-                        RemoteImage::Ready(Arc::new(Image::from_bytes(format, bytes)))
+                        let dims = image_dims(&bytes);
+                        RemoteImage::Ready(Arc::new(Image::from_bytes(format, bytes)), dims)
                     }
                     None => RemoteImage::Failed,
                 };
@@ -2528,6 +2760,52 @@ impl Store {
         .detach();
         None
     }
+}
+
+/// Width and height from a PNG, GIF, JPEG or WebP header.
+fn image_dims(b: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |i: usize| Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as u32);
+    let le16 = |i: usize| Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]) as u32);
+    let be32 = |i: usize| Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    let le24 = |i: usize| {
+        Some(u32::from_le_bytes([
+            *b.get(i)?,
+            *b.get(i + 1)?,
+            *b.get(i + 2)?,
+            0,
+        ]))
+    };
+    let dims = if b.starts_with(&[0x89, b'P', b'N', b'G']) {
+        (be32(16)?, be32(20)?)
+    } else if b.starts_with(b"GIF8") {
+        (le16(6)?, le16(8)?)
+    } else if b.starts_with(&[0xFF, 0xD8]) {
+        // Walk the segments to the first start-of-frame marker.
+        let mut i = 2;
+        loop {
+            if *b.get(i)? != 0xFF {
+                return None;
+            }
+            let marker = *b.get(i + 1)?;
+            if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                break (be16(i + 7)?, be16(i + 5)?);
+            }
+            i += 2 + be16(i + 2)? as usize;
+        }
+    } else if b.len() > 30 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        match &b[12..16] {
+            b"VP8X" => (le24(24)? + 1, le24(27)? + 1),
+            b"VP8 " => (le16(26)? & 0x3FFF, le16(28)? & 0x3FFF),
+            b"VP8L" => {
+                let v = u32::from_le_bytes(b.get(21..25)?.try_into().ok()?);
+                ((v & 0x3FFF) + 1, ((v >> 14) & 0x3FFF) + 1)
+            }
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    (dims.0 > 0 && dims.1 > 0).then_some(dims)
 }
 
 fn sniff(b: &[u8]) -> Option<ImageFormat> {
@@ -2558,6 +2836,24 @@ fn pinned_from(v: &Value, chat_id: &str) -> Option<Message> {
     Some(m)
 }
 
+/// What a notification says about a message when previews are on.
+fn notification_text(m: &Message) -> String {
+    if m.encrypted() {
+        return crate::models::ENCRYPTED_LABEL.into();
+    }
+    if m.forwarded() && m.text().is_empty() {
+        return "ส่งต่อข้อความ".into();
+    }
+    match m.message_type {
+        MessageType::Image => "ส่งรูปภาพ".into(),
+        MessageType::File => format!("ส่งไฟล์ {}", m.file_name.clone().unwrap_or_default())
+            .trim()
+            .to_string(),
+        _ if m.text().is_empty() => "ข้อความใหม่".into(),
+        _ => crate::format::truncate(m.text(), 120),
+    }
+}
+
 /// The mobile app's rule: one reaction per person; the same emoji again removes it.
 fn toggle_reaction(raw: &Value, me: &str, emoji: &str) -> Value {
     let mut list: Vec<Value> = raw
@@ -2586,6 +2882,24 @@ fn device_id() -> &'static str {
 mod tests {
     use super::{pinned_from, toggle_reaction};
     use serde_json::json;
+
+    #[test]
+    fn reads_image_sizes_from_headers() {
+        let mut png = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13];
+        png.extend(b"IHDR");
+        png.extend(640u32.to_be_bytes());
+        png.extend(1600u32.to_be_bytes());
+        assert_eq!(super::image_dims(&png), Some((640, 1600)));
+        let gif = [b'G', b'I', b'F', b'8', b'9', b'a', 0x20, 0x01, 0x10, 0x00];
+        assert_eq!(super::image_dims(&gif), Some((288, 16)));
+        // SOI, an APP0 segment of 4 bytes, then SOF0 with height 300, width 400.
+        let jpg = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01,
+            0x2C, 0x01, 0x90,
+        ];
+        assert_eq!(super::image_dims(&jpg), Some((400, 300)));
+        assert_eq!(super::image_dims(b"nope"), None);
+    }
 
     #[test]
     fn reaction_toggles_and_replaces() {

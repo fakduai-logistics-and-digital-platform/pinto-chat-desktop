@@ -10,6 +10,7 @@ use gpui_kit::component::{
     dialog::DialogButtonProps,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+    scroll::ScrollableElement,
     skeleton::Skeleton,
 };
 use gpui_kit::prelude::*;
@@ -47,6 +48,25 @@ impl MediaTab {
 
 /// Dark ink on the brand green keeps message text above 4.5:1.
 const ON_BUBBLE: u32 = 0x10281A;
+
+/// A file waiting above the composer until it is sent: pasted, dropped or
+/// picked. Images show a thumbnail.
+struct Pending {
+    id: u64,
+    name: String,
+    path: std::path::PathBuf,
+    preview: Option<Arc<Image>>,
+}
+
+fn image_format_for(path: &std::path::Path) -> Option<ImageFormat> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+        "gif" => Some(ImageFormat::Gif),
+        "webp" => Some(ImageFormat::Webp),
+        _ => None,
+    }
+}
 
 /// What the message menu needs to know about one message.
 #[derive(Clone)]
@@ -91,7 +111,7 @@ impl Render for ForwardPicker {
                     .rounded(px(8.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .child(avatar(image, 32., &p))
+                    .child(avatar(image, c.display_name(), 32., &p))
                     .child(
                         div()
                             .flex_1()
@@ -152,6 +172,11 @@ pub struct RoomView {
     editing: Option<String>,
     /// Text after `@` at the end of the composer, in a group.
     mention: Option<String>,
+    /// Files queued above the composer; Enter or send uploads them.
+    pending: Vec<Pending>,
+    pending_seq: u64,
+    /// Widest an image may be inside a bubble at the current window width.
+    media_max_w: f32,
 }
 
 impl RoomView {
@@ -206,6 +231,7 @@ impl RoomView {
                 this.reply = None;
                 this.editing = None;
                 this.mention = None;
+                this.pending.clear();
                 this.composer
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 this.scroll_to_bottom(window, cx);
@@ -213,6 +239,14 @@ impl RoomView {
             cx.notify();
         })
         .detach();
+        // Preview `dialog`: open the unsend confirmation to check its buttons.
+        if cfg!(debug_assertions)
+            && std::env::var("PINTO_PREVIEW").is_ok_and(|v| v.contains("dialog"))
+        {
+            cx.defer_in(window, |this: &mut Self, window, cx| {
+                this.confirm_unsend("m6".into(), window, cx)
+            });
+        }
         Self {
             store,
             composer,
@@ -224,6 +258,9 @@ impl RoomView {
             last_chat: None,
             editing: None,
             mention: None,
+            pending: Vec::new(),
+            pending_seq: 0,
+            media_max_w: MEDIA_MAX_W,
             panel: (cfg!(debug_assertions)
                 && std::env::var("PINTO_PREVIEW").is_ok_and(|v| v.contains("panel")))
             .then_some(MediaTab::Files),
@@ -271,6 +308,9 @@ impl RoomView {
         let Some(chat_id) = self.store.read(cx).selected_chat.clone() else {
             return;
         };
+        if !self.pending.is_empty() && self.editing.is_none() {
+            self.send_pending(cx);
+        }
         if text.is_empty() {
             return;
         }
@@ -291,32 +331,143 @@ impl RoomView {
             .update(cx, |s, cx| s.send_text(&chat_id, text, reply, cx));
     }
 
+    /// The paperclip: pick files, which wait above the composer like a paste.
     fn attach(&mut self, cx: &mut Context<Self>) {
-        let Some(chat_id) = self.store.read(cx).selected_chat.clone() else {
-            return;
-        };
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("ส่งไฟล์".into()),
+            multiple: true,
+            prompt: Some("แนบรูปภาพ".into()),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
             this.update(cx, |this, cx| {
-                let reply = this.reply.take().map(|r| r.message_id);
-                this.stick_to_bottom = true;
-                this.store
-                    .update(cx, |s, cx| s.send_file(&chat_id, path, reply, cx));
+                for p in paths {
+                    this.add_pending_path(p, cx);
+                }
             })
             .ok();
         })
         .detach();
+    }
+
+    fn add_pending_path(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if !path.is_file() || self.pending.iter().any(|p| p.path == path) {
+            return;
+        }
+        // Only pictures for now: other files are refused here, before upload.
+        if image_format_for(&path).is_none() {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ไฟล์")
+                .to_string();
+            self.store.update(cx, |_, cx| {
+                cx.emit(StoreEvent::Toast(
+                    format!("ยังส่งได้เฉพาะรูปภาพ (PNG, JPG, GIF, WebP) · {name}").into(),
+                ))
+            });
+            return;
+        }
+        // Thumbnails for images up to 15 MB; anything else shows its name.
+        let preview = image_format_for(&path)
+            .filter(|_| std::fs::metadata(&path).is_ok_and(|m| m.len() < 15 * 1024 * 1024))
+            .and_then(|f| Some(Arc::new(Image::from_bytes(f, std::fs::read(&path).ok()?))));
+        self.pending_seq += 1;
+        self.pending.push(Pending {
+            id: self.pending_seq,
+            name: path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ไฟล์")
+                .to_string(),
+            path,
+            preview,
+        });
+        cx.notify();
+    }
+
+    /// An image copied to the clipboard (a screenshot, a picture from a
+    /// browser) is written to a temp file so it uploads like any other file.
+    fn add_pending_image(&mut self, image: &Image, cx: &mut Context<Self>) {
+        let ext = match image.format() {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::Gif => "gif",
+            ImageFormat::Webp => "webp",
+            _ => {
+                self.store.update(cx, |_, cx| {
+                    cx.emit(StoreEvent::Toast(
+                        "วางได้เฉพาะรูป PNG, JPG, GIF หรือ WebP".into(),
+                    ))
+                });
+                return;
+            }
+        };
+        let dir = std::env::temp_dir().join("pinto-chat-paste");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!(
+            "รูปภาพ {}.{ext}",
+            chrono::Local::now().format("%Y-%m-%d %H.%M.%S%.3f")
+        ));
+        match std::fs::write(&path, image.bytes()) {
+            Ok(()) => self.add_pending_path(path, cx),
+            Err(e) => log::warn!("write pasted image: {e}"),
+        }
+    }
+
+    /// ⌘V / Ctrl+V with an image or copied files on the clipboard queues them;
+    /// plain text falls through to the input as usual.
+    fn try_paste_files(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        if self.editing.is_some() {
+            return false;
+        }
+        let mut took = false;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    self.add_pending_image(image, cx);
+                    took = true;
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    for p in paths.paths() {
+                        self.add_pending_path(p.clone(), cx);
+                    }
+                    took = true;
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        took
+    }
+
+    fn remove_pending(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.pending.retain(|p| p.id != id);
+        cx.notify();
+    }
+
+    fn send_pending(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.store.read(cx).selected_chat.clone() else {
+            return;
+        };
+        let mut reply = self.reply.take().map(|r| r.message_id);
+        self.stick_to_bottom = true;
+        for p in std::mem::take(&mut self.pending) {
+            // The reply goes with the first file only.
+            let r = reply.take();
+            self.store
+                .update(cx, |s, cx| s.send_file(&chat_id, p.path, r, cx));
+        }
+        cx.notify();
+    }
+
+    fn open_image(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self.store.read(cx).selected_chat.clone() else {
+            return;
+        };
+        super::viewer::open(self.store.clone(), &chat, message_id, cx);
     }
 
     fn start_reply(&mut self, message_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -386,13 +537,13 @@ impl RoomView {
 
     fn confirm_unsend(&mut self, message_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
             let p = cx.palette();
             let store = store.clone();
             let id = message_id.clone();
             dialog
                 .title("ยกเลิกข้อความนี้")
-                .w(px(400.))
+                .width(px(400.))
                 .child(
                     div()
                         .text_size(px(14.))
@@ -406,7 +557,6 @@ impl RoomView {
                         .cancel_text("ไม่ใช่ตอนนี้")
                         .show_cancel(true),
                 )
-                .footer(div())
                 .on_ok(move |_, _, cx| {
                     let id = id.clone();
                     store.update(cx, |s, cx| {
@@ -429,7 +579,7 @@ impl RoomView {
             selected: Vec::new(),
         });
         let store = self.store.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_alert_dialog(cx, move |dialog, _, _| {
             let (store, picker, from, id) = (
                 store.clone(),
                 picker.clone(),
@@ -438,7 +588,7 @@ impl RoomView {
             );
             dialog
                 .title("ส่งต่อไปที่")
-                .w(px(420.))
+                .width(px(420.))
                 .child(picker.clone())
                 .button_props(
                     DialogButtonProps::default()
@@ -446,7 +596,6 @@ impl RoomView {
                         .cancel_text("ยกเลิก")
                         .show_cancel(true),
                 )
-                .footer(div())
                 .on_ok(move |_, _, cx| {
                     let to = picker.read(cx).selected.clone();
                     if to.is_empty() {
@@ -477,13 +626,13 @@ impl RoomView {
 
     fn confirm_delete(&mut self, message_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_alert_dialog(cx, move |dialog, _, cx| {
             let p = cx.palette();
             let store = store.clone();
             let id = message_id.clone();
             dialog
                 .title("ลบข้อความนี้")
-                .w(px(400.))
+                .width(px(400.))
                 .child(
                     div()
                         .text_size(px(14.))
@@ -497,7 +646,6 @@ impl RoomView {
                         .cancel_text("ยกเลิก")
                         .show_cancel(true),
                 )
-                .footer(div())
                 .on_ok(move |_, _, cx| {
                     let id = id.clone();
                     store.update(cx, |s, cx| {
@@ -579,7 +727,7 @@ impl RoomView {
         let what = match m.message_type {
             MessageType::Image => "รูปภาพ".to_string(),
             MessageType::File => m.file_name.clone().unwrap_or_else(|| "ไฟล์".into()),
-            _ => format::truncate(m.text(), 80),
+            _ => format::truncate(&crate::models::preview_text(m.text()), 80),
         };
         let id = m.message_id.clone();
         Some(
@@ -1015,15 +1163,10 @@ impl RoomView {
             .justify_center()
             .gap(px(4.))
             .child(
-                div()
-                    .size(px(88.))
-                    .mb(px(20.))
-                    .rounded_full()
-                    .bg(p.primary_tint)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(img("images/logo.png").size(px(48.))),
+                img("images/logo.png")
+                    .size(px(64.))
+                    .rounded(px(14.))
+                    .mb(px(16.)),
             )
             .child(
                 div()
@@ -1045,6 +1188,7 @@ impl RoomView {
         let chat = store.selected().cloned();
         let connection = store.connection;
         let typing = chat.as_ref().is_some_and(|c| store.is_typing(&c.chat_id));
+        let list_collapsed = store.list_collapsed;
         let online = chat.as_ref().is_some_and(|c| store.chat_online(c));
         let member_count = chat
             .as_ref()
@@ -1099,7 +1243,26 @@ impl RoomView {
                         })),
                 )
             })
-            .child(avatar(image, 40., p))
+            // Wide window: fold the chat list away, or bring it back.
+            .when(!narrow, |d| {
+                d.child(
+                    icon_button(
+                        "room-toggle-list",
+                        if list_collapsed {
+                            IconName::PanelLeftOpen
+                        } else {
+                            IconName::PanelLeftClose
+                        },
+                        32.,
+                        p.ink_secondary,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |s, cx| s.toggle_list(cx))
+                    })),
+                )
+            })
+            .child(avatar(image, &name, 40., p))
             .child(
                 drag_region(div())
                     .flex_1()
@@ -1311,17 +1474,28 @@ impl RoomView {
             .as_ref()
             .map(|u| u.user_id.clone())
             .unwrap_or_default();
-        let sender_avatar = m.sender().avatar_url;
+        let sender_avatar = store.sender_avatar(m);
         let avatar_img = (!own && !compact)
             .then_some(sender_avatar)
             .flatten()
             .and_then(|u| self.store.update(cx, |s, cx| s.image(&u, cx)));
-        let media = (m.message_type == MessageType::Image)
-            .then(|| m.media_url.clone())
-            .flatten()
+        let media_url = m.image_url();
+        let media = media_url
+            .clone()
             .and_then(|u| self.store.update(cx, |s, cx| s.image(&u, cx)));
+        // Lay the image out at its real proportions; without a size GPUI keeps
+        // the file's full height in the layout and the bubble balloons.
+        let media_box = m
+            .media_dims()
+            .or_else(|| media_url.and_then(|u| self.store.read(cx).image_size(&u)))
+            .map(|(w, h)| fit_image(w, h, self.media_max_w));
 
-        let (bg, fg, meta) = if own {
+        let unsent = m.unsent();
+        // An unsent message is a quiet note on either side: no green, no
+        // media, no quote, no reactions or read count, one muted line.
+        let (bg, fg, meta) = if unsent {
+            (p.surface, p.ink_subtitle, p.ink_subtitle)
+        } else if own {
             let ink: Hsla = rgb(ON_BUBBLE).into();
             (p.primary, ink, ink.opacity(0.7))
         } else {
@@ -1329,8 +1503,7 @@ impl RoomView {
         };
         let r = px(16.);
         let tail = px(6.);
-        let unsent = m.unsent();
-        let has_text = !unsent && !m.text().is_empty();
+        let has_text = !unsent && !m.caption().is_empty();
         let failed = m.status == MessageStatus::Failed;
         let sent = matches!(
             m.status,
@@ -1342,7 +1515,8 @@ impl RoomView {
             pinned,
             can_edit,
             can_unsend: own && sent && !unsent,
-            can_forward: sent && !unsent,
+            // Encrypted rows cannot be forwarded, as on the phone.
+            can_forward: sent && !unsent && !m.encrypted(),
         };
         let reactions = m.reactions();
         let readers = m.read_by_others().len();
@@ -1356,7 +1530,10 @@ impl RoomView {
             .text_size(px(14.))
             .line_height(px(21.))
             .rounded(r)
-            .when(!own && !p.dark, |d| d.border_1().border_color(p.hairline))
+            .when((!own || unsent) && !p.dark, |d| {
+                d.border_1().border_color(p.hairline)
+            })
+            .when(unsent, |d| d.py(px(8.)))
             .flex()
             .flex_col()
             .gap(px(4.));
@@ -1390,10 +1567,41 @@ impl RoomView {
                     .line_height(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.primary_ink)
-                    .child(sender_name),
+                    .child(sender_name.clone()),
             );
         }
-        if reply.is_some() || reply_pending {
+        // Reply to a Note from the phone: the note's text as a quote on top.
+        if let Some(n) = (!unsent)
+            .then(|| crate::models::note_reply(m.text()))
+            .flatten()
+        {
+            bubble =
+                bubble.child(
+                    div()
+                        .pl(px(8.))
+                        .border_l_2()
+                        .border_color(if own { fg.opacity(0.4) } else { p.primary })
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(icon(IconName::StickyNote, 12., fg))
+                                .child("ตอบกลับโน้ต"),
+                        )
+                        .child(div().truncate().text_color(meta).child(
+                            if n.note_text.is_empty() {
+                                "โน้ตไม่พร้อมใช้งาน".to_string()
+                            } else {
+                                format::truncate(&n.note_text, 60)
+                            },
+                        )),
+                );
+        }
+        if !unsent && (reply.is_some() || reply_pending) {
             let (who, what) = reply
                 .map(|r| (r.sender_name, format::truncate(&r.content, 60)))
                 .unwrap_or_else(|| ("ข้อความที่ตอบกลับ".into(), "ไม่พบข้อความต้นฉบับในเครื่องนี้".into()));
@@ -1409,16 +1617,26 @@ impl RoomView {
             );
         }
         match m.message_type {
+            _ if unsent => {}
             MessageType::Image => {
+                let (bw, bh) = media_box.unwrap_or((220_f32.min(self.media_max_w), 140.));
+                let open_id = m.message_id.clone();
                 bubble = bubble.child(match media {
-                    Some(img_data) => img(img_data)
-                        .max_w(px(280.))
-                        .max_h(px(320.))
-                        .rounded(px(8.))
+                    Some(img_data) => div()
+                        .id(SharedString::from(format!("img-{}", m.message_id)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_image(&open_id, cx)))
+                        .child(
+                            img(img_data)
+                                .w(px(bw))
+                                .h(px(bh))
+                                .object_fit(ObjectFit::Cover)
+                                .rounded(px(8.)),
+                        )
                         .into_any_element(),
                     None => div()
-                        .w(px(220.))
-                        .h(px(140.))
+                        .w(px(bw))
+                        .h(px(bh))
                         .rounded(px(8.))
                         .bg(if own {
                             fg.opacity(0.1)
@@ -1466,9 +1684,32 @@ impl RoomView {
             _ => {}
         }
         if unsent {
-            bubble = bubble.child(div().text_color(meta).child("ยกเลิกข้อความแล้ว"));
-        } else if has_text {
-            bubble = bubble.child(div().child(m.text().to_string()));
+            bubble = bubble.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(13.))
+                    .text_color(meta)
+                    .child(icon(IconName::Undo2, 14., meta))
+                    .child(if own {
+                        "คุณยกเลิกข้อความแล้ว"
+                    } else {
+                        "ยกเลิกข้อความแล้ว"
+                    }),
+            );
+        } else if m.encrypted() {
+            bubble = bubble.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_color(meta)
+                    .child(icon(IconName::Lock, 14., meta))
+                    .child("ข้อความที่เข้ารหัส · เปิดอ่านในแอป Pinto บนมือถือ"),
+            );
+        } else if !m.caption().is_empty() {
+            bubble = bubble.child(div().child(format::breakable(m.caption())));
         }
         // Time and delivery status once, at the end of a run; failures always show.
         if show_meta || m.status == MessageStatus::Failed {
@@ -1483,11 +1724,11 @@ impl RoomView {
                     .text_color(meta)
                     .font_features(tnum())
                     .when(m.is_edited && !unsent, |d| d.child("แก้ไขแล้ว ·"))
-                    .when(own && group && readers > 0, |d| {
+                    .when(own && group && readers > 0 && !unsent, |d| {
                         d.child(format!("อ่านแล้ว {readers} ·"))
                     })
                     .child(format::time(&m.created_at))
-                    .when(own, |d| d.child(self.status_mark(m, meta))),
+                    .when(own && !unsent, |d| d.child(self.status_mark(m, meta))),
             );
         }
 
@@ -1539,7 +1780,7 @@ impl RoomView {
                 d.child(if compact {
                     div().w(px(32.)).flex_none().into_any_element()
                 } else {
-                    avatar(avatar_img, 32., p)
+                    avatar(avatar_img, &sender_name, 32., p)
                 })
             })
             // The "…" button sits in the bubble's own row, a fixed 8px from it;
@@ -1754,6 +1995,61 @@ impl RoomView {
             _ => Vec::new(),
         };
         let editing = self.editing.is_some();
+        let can_send = has_text || (!self.pending.is_empty() && !editing);
+        let pending: Vec<AnyElement> = self
+            .pending
+            .iter()
+            .map(|f| {
+                let id = f.id;
+                let remove = icon_button(
+                    SharedString::from(format!("unpend-{id}")),
+                    IconName::X,
+                    20.,
+                    p.ink_secondary,
+                    p,
+                )
+                .rounded_full()
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.hairline)
+                .on_click(cx.listener(move |this, _, _, cx| this.remove_pending(id, cx)));
+                let tile = div()
+                    .relative()
+                    .flex_none()
+                    .size(px(72.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(p.hairline)
+                    .bg(p.surface_muted);
+                match &f.preview {
+                    Some(image) => tile.child(
+                        img(image.clone())
+                            .size(px(70.))
+                            .rounded(px(9.))
+                            .object_fit(ObjectFit::Cover),
+                    ),
+                    None => tile
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.))
+                        .px(px(6.))
+                        .child(icon(IconName::File, 18., p.ink_secondary))
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_center()
+                                .text_size(px(11.))
+                                .text_color(p.ink_secondary)
+                                .child(f.name.clone()),
+                        ),
+                }
+                .child(div().absolute().top(px(-6.)).right(px(-6.)).child(remove))
+                .into_any_element()
+            })
+            .collect();
         div()
             .flex_none()
             .px(px(24.))
@@ -1763,6 +2059,19 @@ impl RoomView {
             .flex_col()
             .items_center()
             .gap(px(8.))
+            .when(!pending.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .max_w(px(768.))
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .pt(px(6.))
+                        .px(px(4.))
+                        .children(pending),
+                )
+            })
             .when(!suggestions.is_empty(), |d| {
                 d.child(
                     div()
@@ -1897,12 +2206,17 @@ impl RoomView {
                                 .on_click(cx.listener(|this, _, _, cx| this.attach(cx))),
                         )
                     })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.composer).appearance(false)),
-                    )
+                    .child(div().flex_1().min_w_0().child({
+                        // ⌘V / Ctrl+V with an image or copied files: they
+                        // go to the preview row; text pastes as usual.
+                        let room = cx.entity().downgrade();
+                        Input::new(&self.composer)
+                            .appearance(false)
+                            .on_paste(move |item, _, cx| {
+                                room.update(cx, |v, cx| v.try_paste_files(item, cx))
+                                    .unwrap_or(false)
+                            })
+                    }))
                     .child(
                         div()
                             .id("send")
@@ -1912,7 +2226,7 @@ impl RoomView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(has_text, |d| {
+                            .when(can_send, |d| {
                                 let hover = p.primary_hover;
                                 d.bg(p.primary).cursor_pointer().hover(move |s| s.bg(hover))
                             })
@@ -1923,7 +2237,7 @@ impl RoomView {
                                     IconName::SendHorizontal
                                 },
                                 ICON,
-                                if has_text {
+                                if can_send {
                                     rgb(ON_BUBBLE).into()
                                 } else {
                                     p.ink_disabled
@@ -1939,6 +2253,18 @@ impl Render for RoomView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette();
         let narrow = window.viewport_size().width < px(super::shell::NARROW_W);
+        // Room width = window minus the rail, the chat list (wide layout) and
+        // the media panel. A bubble takes up to 66% of the message column
+        // (48 px side padding, 40 px avatar column) less its own 28 px padding.
+        let room_w = f32::from(window.viewport_size().width)
+            - super::shell::RAIL_W
+            - if narrow || self.store.read(cx).list_collapsed {
+                0.
+            } else {
+                300.
+            }
+            - if self.panel.is_some() { 320. } else { 0. };
+        self.media_max_w = ((room_w - 48. - 40.) * 0.66 - 28.).clamp(120., MEDIA_MAX_W);
         if self.store.read(cx).selected_chat.is_none() {
             return self.render_empty(&p).into_any_element();
         }
@@ -1956,10 +2282,19 @@ impl Render for RoomView {
         let pinned = self.render_pinned(cx, &p);
         let panel = self.panel.map(|t| self.render_panel(t, cx, &p));
 
+        let drop_hover = p.primary_tint;
         let conversation = div()
+            .id("conversation")
             .flex_1()
             .min_w_0()
             .h_full()
+            // Files dragged in from Finder / Explorer join the preview row.
+            .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_hover))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                for p in paths.paths() {
+                    this.add_pending_path(p.clone(), cx);
+                }
+            }))
             .flex()
             .flex_col()
             .child(
@@ -1974,10 +2309,12 @@ impl Render for RoomView {
                                 .inset_0()
                                 .size_full()
                                 .object_fit(ObjectFit::Cover)
-                                .opacity(if p.dark { 0.03 } else { 0.05 }),
+                                .opacity(if p.dark { 0.015 } else { 0.025 }),
                         )
                     })
                     .child(messages)
+                    // Scrollbar on the fixed wrapper, not on the moving list.
+                    .vertical_scrollbar(&self.scroll)
                     .when(far, |d| {
                         d.child(
                             div().absolute().right(px(28.)).bottom(px(12.)).child(
@@ -2046,4 +2383,17 @@ impl Render for RoomView {
             )
             .into_any_element()
     }
+}
+
+/// Display size for an image bubble: at most 280 x 320, keeping proportions,
+/// and never smaller than 80 px on its short side so thin images stay tappable.
+/// Image bubbles are at most this wide on a roomy window.
+const MEDIA_MAX_W: f32 = 280.;
+
+/// Display size for an image bubble: at most `max_w` x 320, keeping
+/// proportions, and never under 80 px on a side so thin images stay tappable.
+fn fit_image(w: u32, h: u32, max_w: f32) -> (f32, f32) {
+    let (w, h) = (w as f32, h as f32);
+    let scale = (max_w / w).min(320. / h).min(1.);
+    ((w * scale).max(80.).min(max_w), (h * scale).max(80.))
 }

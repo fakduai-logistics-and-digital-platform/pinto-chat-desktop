@@ -509,6 +509,27 @@ impl Api {
         Ok(messages_of(&v))
     }
 
+    /// Messages after `since_seq`, oldest first, at most `limit` (≤ 100).
+    /// The bool says whether more are waiting.
+    pub fn sync(
+        &self,
+        chat_id: &str,
+        since_seq: i64,
+        limit: usize,
+    ) -> ApiResult<(Vec<Value>, bool)> {
+        let v = self.request(
+            "GET",
+            &format!("/v1/chats/{chat_id}/sync?since_seq={since_seq}&limit={limit}"),
+            Body::Empty,
+        )?;
+        let more = v
+            .get("pagination")
+            .and_then(|p| p.get("has_next"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok((messages_of(&v), more))
+    }
+
     /// Messages in a `sequence_id` range (at most 500), to fill gaps.
     pub fn repair(&self, chat_id: &str, from: i64, to: i64) -> ApiResult<Vec<Value>> {
         let v = self.request(
@@ -620,7 +641,15 @@ impl Api {
         } else {
             "file"
         };
+        // The API requires `content`; the phone sends this stock label with
+        // images (and `Message::caption` hides it again).
+        let label = if kind == "image" {
+            "ส่งรูปภาพ"
+        } else {
+            "ส่งไฟล์"
+        };
         let form = Form::new()
+            .text("content", label)
             .text("message_type", kind)
             .opt("reply_to", reply_to)
             .text("client_message_id", client_message_id)

@@ -5,6 +5,7 @@ mod login;
 mod room;
 mod settings;
 mod shell;
+pub mod viewer;
 mod widgets;
 
 use std::time::Duration;
@@ -30,6 +31,9 @@ enum Screen {
     },
 }
 
+/// Tags chat notifications so a newer one for the same chat replaces the last.
+struct ChatNotification;
+
 pub struct PintoApp {
     store: Entity<Store>,
     screen: Screen,
@@ -42,6 +46,30 @@ impl PintoApp {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.subscribe_in(&store, window, Self::on_store_event)
             .detach();
+        // Closing the window keeps the app (and its socket and notifications)
+        // running in the tray: hidden on macOS, minimized on Windows.
+        let tray_store = store.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            if !tray_store.read(cx).settings.close_to_tray
+                || !cfg!(any(target_os = "macos", target_os = "windows"))
+            {
+                return true;
+            }
+            if cfg!(target_os = "macos") {
+                cx.hide();
+            } else {
+                window.minimize_window();
+            }
+            false
+        });
+        // The store needs to know when the window is in front: the open chat
+        // only counts as read then, and it decides banner vs. system notification.
+        cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            this.store
+                .update(cx, |s, cx| s.set_window_active(active, cx));
+        })
+        .detach();
         cx.observe_in(&store, window, |this, _, window, cx| {
             this.sync_screen(window, cx);
             this.sync_theme(window, cx);
@@ -131,17 +159,41 @@ impl PintoApp {
     ) {
         match ev {
             StoreEvent::Toast(text) => self.show_toast(text.clone(), cx),
-            StoreEvent::Notify { title, body } => {
-                // Only interrupt when the window is in the background; the unread
-                // badge covers the rest.
-                if !window.is_window_active() {
-                    window.push_notification(
-                        Notification::new()
-                            .title(title.clone())
-                            .message(body.clone())
-                            .system(),
-                        cx,
-                    );
+            StoreEvent::Notify {
+                chat_id,
+                title,
+                body,
+            } => {
+                // Window in the background: the macOS notification centre (needs
+                // the .app bundle). In front: a banner inside the window, since the
+                // message is for a chat that is not open. Either one opens the chat.
+                let store = self.store.clone();
+                let id = chat_id.clone();
+                let note = Notification::new()
+                    .id1::<ChatNotification>(SharedString::from(chat_id.clone()))
+                    .title(title.clone())
+                    .message(body.clone())
+                    .on_click(move |_, window, cx| {
+                        window.activate_window();
+                        store.update(cx, |s, cx| s.select_chat(Some(id.clone()), cx));
+                    });
+                log::debug!(
+                    "notify chat {chat_id}: {}",
+                    if window.is_window_active() {
+                        "in-app banner"
+                    } else {
+                        "system"
+                    }
+                );
+                let note = if window.is_window_active() {
+                    note.placement(Anchor::TopRight)
+                } else {
+                    note.system()
+                };
+                window.push_notification(note, cx);
+                let settings = &self.store.read(cx).settings;
+                if settings.sound_enabled {
+                    crate::sound::play_notification(settings.sound);
                 }
             }
             StoreEvent::SignedOut => {

@@ -26,7 +26,15 @@ futures = "0.3"
 flate2 = "1"
 urlencoding = "2"
 log = "0.4"
+# New-message chime, synthesized in code (no decoders needed).
+rodio = { version = "0.19", default-features = false }
 env_logger = "0.11"
+
+# System tray (macOS menu bar, Windows notification area). Linux would need GTK.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tray-icon = "0.24"
+# Renders the vector tray logo (already built for GPUI).
+resvg = { version = "0.46", default-features = false }
 
 [build-dependencies]
 winresource = "0.1"

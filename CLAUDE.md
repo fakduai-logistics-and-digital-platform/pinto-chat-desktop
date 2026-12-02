@@ -75,7 +75,9 @@ src/
 assets/
 ├── fonts/         IBM Plex Sans Thai (Regular, Medium, SemiBold), embedded
 ├── images/        logo, chat wallpaper pattern, embedded
-└── icons/         app icons (icns/ico/png) for bundling
+└── icons/         app icons from the mobile app's logo: icon.icns (macOS grid,
+                   824px rounded square + shadow), icon.ico (Windows tile,
+                   16–256px), icon.png, tray.svg (logo without background)
 ```
 
 ## Key Implementation Details
@@ -119,13 +121,22 @@ Remote avatars and image messages are fetched by `Store::image(url, cx)` (bytes 
 
 **Add a screen**: view in `src/ui/`, add a variant to `Screen` in `ui/mod.rs`, navigate via an event the root subscribes to.
 
+**Notifications**: `Store::on_new_message` emits `StoreEvent::Notify { chat_id, title, body }` for messages from others unless the chat is open with the window in front (muted chats only when you are @mentioned). The root view (`ui/mod.rs`) shows a system notification when the window is in the background and an in-window banner otherwise; both open the chat on click. `PINTO_PREVIEW=room-notify scripts/dev-app.sh` posts a fake group message every 8 s to try it.
+
+**System tray** (`src/tray.rs`, macOS and Windows via `tray-icon`): the vector logo `assets/icons/tray.svg` rendered with `resvg` (macOS: black template from the letter layer, recoloured by the menu bar; Windows: full colour), with the unread count (menu bar title on macOS, tooltip on Windows), a menu with open, up to 5 unread chats, a notifications toggle and quit. Closing the window keeps the app running (hidden on macOS, minimized on Windows) when `settings.close_to_tray` is on; the Dock icon or tray brings it back. `cx.set_app_identity` in `main.rs` gives Windows the AppUserModelID its toasts need.
+
+**Attachments and images**: pasting (⌘V / Ctrl+V) an image or copied files, dropping files on the conversation, or the paperclip all queue files above the composer as thumbnails (`RoomView::pending`); Enter or send uploads them. Pasted images are written to `$TMPDIR/pinto-chat-paste/` first. Clicking an image opens `ui/viewer.rs`, one reused window with the picture, a strip of every image in the chat, arrow keys, copy and save. Image bubbles are sized from `media.width/height` or the file header (`store::image_dims`); GIFs from the phone carry their URL in `content` (`Message::image_url`).
+
+**Sound**: `src/sound.rs` (rodio) plays a synthesized chime with each new-message notification, at most once per 1.2 s; `settings.sound_enabled` turns it off.
+
 **Debug realtime**: run with `RUST_LOG=debug cargo run`; socket errors log from `realtime.rs`.
 
 ## Known Limitations / TODOs
 
 - Thai line breaking only at spaces (no ICU4X Thai segmenter in this build).
 - Composer is single-line (Enter sends).
-- OS notifications need an `.app` bundle; not set up yet.
+- E2EE messages show a locked label: this app has no keys to decrypt them.
+- macOS system notifications only work from an `.app` bundle (`UserNotifications` is off under `cargo run`). Use `scripts/dev-app.sh` to run the debug build as `Pinto Chat Dev.app`; the first notification asks for permission.
 - No sync conflict resolution (last write wins), no encryption at rest, no message search.
 - Local-only (this device, no sync): wallpaper, media/files/links panel, chat export, "delete for me".
 - Not built yet: groups (create, info, members, roles, invite links), server media gallery, multi-select, jump to date, video/GIF/link cards, bot generating state, streaks.

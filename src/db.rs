@@ -70,6 +70,7 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(MIGRATIONS)?;
         add_columns(&conn)?;
+        normalize_times(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -388,6 +389,33 @@ impl Db {
 
 /// Columns added after the Tauri schema. `ALTER TABLE ADD COLUMN` has no
 /// `IF NOT EXISTS`, so check `table_info` first; safe on old and new files.
+/// Rewrites message times stored in other offsets (`+07:00`) to the UTC `Z`
+/// form, so `ORDER BY created_at` is chronological. Rows already in `Z` form
+/// are skipped, so after the first run this finds nothing.
+fn normalize_times(conn: &Connection) -> rusqlite::Result<()> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT message_id, created_at FROM messages WHERE created_at NOT LIKE '%Z'",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (id, at) in rows {
+        let fixed = crate::models::normalize_time(&at);
+        if fixed != at {
+            tx.execute(
+                "UPDATE messages SET created_at = ? WHERE message_id = ?",
+                params![fixed, id],
+            )?;
+        }
+    }
+    tx.commit()
+}
+
 fn add_columns(conn: &Connection) -> rusqlite::Result<()> {
     let existing: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('messages')")?

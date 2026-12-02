@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// Narrow rail; the window controls overhang into the sidebar's empty top strip.
-const RAIL_W: f32 = 56.;
+pub const RAIL_W: f32 = 56.;
 
 pub enum ShellEvent {
     OpenSettings,
@@ -48,7 +48,9 @@ enum Section {
 
 /// Below this width the window shows one column at a time, like LINE's
 /// compact window: the list, or the open chat with a back button.
-pub const NARROW_W: f32 = 720.;
+/// Below this the window shows the list or the open chat, not both: the list
+/// (300) and rail (56) would leave the room under ~480 px.
+pub const NARROW_W: f32 = 840.;
 
 pub struct ShellView {
     people_search: Entity<InputState>,
@@ -230,7 +232,7 @@ impl ShellView {
                     .cursor_pointer()
                     .when(menu_open, |d| d.bg(active_bg))
                     .hover(move |s| s.bg(hover_bg))
-                    .child(avatar(photo, 28., p))
+                    .child(avatar(photo, user.display_name(), 28., p))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.user_menu_open = !this.user_menu_open;
                         cx.notify();
@@ -407,7 +409,7 @@ impl ShellView {
                         .py(px(10.))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
-                        .child(avatar(image, 40., p))
+                        .child(avatar(image, u.display_name(), 40., p))
                         .child(
                             div()
                                 .flex_1()
@@ -581,7 +583,7 @@ impl ShellView {
                         .px(px(16.))
                         .py(px(10.))
                         .hover(move |s| s.bg(hover))
-                        .child(avatar(image, 40., p))
+                        .child(avatar(image, u.display_name(), 40., p))
                         .child(
                             div()
                                 .flex_1()
@@ -738,7 +740,7 @@ impl ShellView {
                             .items_center()
                             .gap(px(12.))
                             .p(px(8.))
-                            .child(avatar(image, 36., p))
+                            .child(avatar(image, user.display_name(), 36., p))
                             .child(
                                 div()
                                     .min_w_0()
@@ -862,9 +864,11 @@ impl ShellView {
             "กำลังพิมพ์…".to_string()
         } else {
             format::truncate(
-                chat.last_message_preview
-                    .as_deref()
-                    .unwrap_or("ยังไม่มีข้อความ"),
+                &crate::models::preview_text(
+                    chat.last_message_preview
+                        .as_deref()
+                        .unwrap_or("ยังไม่มีข้อความ"),
+                ),
                 48,
             )
         };
@@ -895,7 +899,7 @@ impl ShellView {
                 div()
                     .relative()
                     .flex_none()
-                    .child(avatar(image, size, p))
+                    .child(avatar(image, chat.display_name(), size, p))
                     .when(online, |d| {
                         d.child(
                             div()
@@ -1010,12 +1014,12 @@ impl ShellView {
                 .item(PopupMenuItem::new("ลบแชท").icon(IconName::Trash).on_click(
                     move |_, window, cx| {
                         let (store, id, name) = (c.clone(), ic.clone(), name.clone());
-                        window.open_dialog(cx, move |dialog, _, cx| {
+                        window.open_alert_dialog(cx, move |dialog, _, cx| {
                             let pal = cx.palette();
                             let (store, id) = (store.clone(), id.clone());
                             dialog
                                 .title(format!("ลบแชท {name}"))
-                                .w(px(400.))
+                                .width(px(400.))
                                 .child(
                                     div()
                                         .text_size(px(14.))
@@ -1029,7 +1033,6 @@ impl ShellView {
                                         .cancel_text("ยกเลิก")
                                         .show_cancel(true),
                                 )
-                                .footer(div())
                                 .on_ok(move |_, _, cx| {
                                     store.update(cx, |s, cx| s.delete_chat(&id, cx)).ok();
                                     true
@@ -1232,8 +1235,11 @@ impl Render for ShellView {
         let p = cx.palette();
         self.narrow = window.viewport_size().width < px(NARROW_W);
         let chat_open = self.store.read(cx).selected_chat.is_some();
-        // Narrow: the list, or the open chat, never both.
-        let show_list = !self.narrow || !chat_open || self.section != Section::Chats;
+        // Narrow: the list, or the open chat, never both. Wide: both, unless
+        // the list was folded away from the room header.
+        let collapsed = self.store.read(cx).list_collapsed;
+        let show_list =
+            (!self.narrow && !collapsed) || !chat_open || self.section != Section::Chats;
         let show_room = !self.narrow || (chat_open && self.section == Section::Chats);
         div()
             .size_full()

@@ -5,6 +5,74 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Label shown instead of an end-to-end encrypted message. This app has no
+/// E2EE keys, so it cannot read them; the phone can.
+pub const ENCRYPTED_LABEL: &str = "ข้อความที่เข้ารหัส";
+
+/// A Megolm envelope from the mobile app's E2EE (`{"alg":"pinto.megolm.v1",...}`).
+pub fn is_encrypted_envelope(content: &str) -> bool {
+    let t = content.trim_start();
+    t.starts_with("{\"alg\":\"pinto.megolm")
+        || (t.starts_with('{')
+            && serde_json::from_str::<Value>(t).is_ok_and(|v| {
+                v.get("alg")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.starts_with("pinto.megolm"))
+            }))
+}
+
+/// A reply to someone's Note from the phone:
+/// `<!--note_reply:{noteId}:{noteUserId}:{urlencoded note text}-->{reply}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteReply {
+    pub note_text: String,
+    pub reply: String,
+}
+
+/// `NoteReplyData.parse` from the mobile app.
+pub fn note_reply(content: &str) -> Option<NoteReply> {
+    let start = content.find("<!--")?;
+    let end = content[start..].find("-->")? + start;
+    let inner = content[start + 4..end].trim();
+    let rest = inner
+        .strip_prefix("note_reply")?
+        .trim_start()
+        .strip_prefix(':')?;
+    let mut parts = rest.splitn(3, ':');
+    let (_note, _user, text) = (parts.next()?, parts.next()?, parts.next()?);
+    let text = text.trim();
+    let note_text = urlencoding::decode(text)
+        .map(|t| t.into_owned())
+        .unwrap_or_else(|_| text.to_string());
+    let reply = format!("{}{}", &content[..start], &content[end + 3..])
+        .trim()
+        .to_string();
+    Some(NoteReply { note_text, reply })
+}
+
+/// Chat-list and notification text for a message body.
+pub fn preview_text(content: &str) -> String {
+    if is_encrypted_envelope(content) {
+        ENCRYPTED_LABEL.to_string()
+    } else if let Some(n) = note_reply(content) {
+        format!("ตอบกลับโน้ต: {}", n.reply)
+    } else {
+        content.to_string()
+    }
+}
+
+/// One stored form for every timestamp: UTC with milliseconds and `Z`.
+/// SQLite orders messages by comparing these strings, so a server time in
+/// `+07:00` next to a local one in `Z` sorted out of place (a message just
+/// sent landed above older ones). Unparseable input is kept as it is.
+pub fn normalize_time(s: &str) -> String {
+    let t = parse_time(s);
+    if t == DateTime::<Utc>::UNIX_EPOCH && !s.starts_with("1970") {
+        return s.to_string();
+    }
+    t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -352,7 +420,9 @@ impl Message {
             is_edited: b(raw, "is_edited"),
             raw_json: Some(raw.to_string()),
             sent_at: s(raw, "sent_at"),
-            created_at: s(raw, "created_at").unwrap_or_else(|| now.clone()),
+            created_at: s(raw, "created_at")
+                .map(|t| normalize_time(&t))
+                .unwrap_or_else(|| now.clone()),
             updated_at: now,
         }
     }
@@ -533,6 +603,55 @@ impl Message {
             .is_some_and(|f| f.is_object() && !f.as_object().is_some_and(|o| o.is_empty()))
     }
 
+    /// End-to-end encrypted (`message_type: encrypted` or a Megolm envelope).
+    pub fn encrypted(&self) -> bool {
+        is_encrypted_envelope(self.text())
+            || self.raw().get("message_type").and_then(Value::as_str) == Some("encrypted")
+    }
+
+    /// Where an image message's picture is. GIFs from the phone carry no
+    /// `media`: the GIF's URL is the content.
+    pub fn image_url(&self) -> Option<String> {
+        if self.message_type != MessageType::Image {
+            return None;
+        }
+        self.media_url.clone().or_else(|| {
+            let t = self.text().trim();
+            (t.starts_with("https://") && !t.contains(char::is_whitespace)).then(|| t.to_string())
+        })
+    }
+
+    /// `media.width` / `media.height` when the server sends them.
+    pub fn media_dims(&self) -> Option<(u32, u32)> {
+        let raw = self.raw();
+        let media = raw.get("media")?;
+        let n = |k: &str| media.get(k)?.as_u64().filter(|v| *v > 0).map(|v| v as u32);
+        Some((n("width")?, n("height")?))
+    }
+
+    /// Text worth showing under media. The apps fill `content` with a stock
+    /// label ("ส่งรูปภาพ") or, for GIFs, the image URL itself; neither is a caption.
+    pub fn caption(&self) -> &str {
+        if self.encrypted() {
+            return "";
+        }
+        if let Some(i) = self.text().find("-->")
+            && self.text().contains("<!--note_reply")
+        {
+            return self.text()[i + 3..].trim();
+        }
+        let t = self.text().trim();
+        if self.message_type == MessageType::Text {
+            return self.text();
+        }
+        let stock = ["ส่งรูปภาพ", "ส่งวิดีโอ", "ส่งไฟล์"];
+        if stock.contains(&t) || self.image_url().as_deref() == Some(t) {
+            ""
+        } else {
+            self.text()
+        }
+    }
+
     pub fn text(&self) -> &str {
         self.content.as_deref().unwrap_or("")
     }
@@ -574,6 +693,62 @@ mod tests {
         assert!(m.add_reader("b", "t"));
         assert_eq!(m.read_by_others().len(), 2);
         assert_eq!(m.status, MessageStatus::Read);
+    }
+
+    #[test]
+    fn note_replies_split_into_note_and_reply() {
+        let c = "<!--note_reply:50295c1c-9bc1:771aff8d-35d0:%E0%B8%81%E0%B8%94%E0%B9%80-->❤️";
+        let n = note_reply(c).unwrap();
+        assert_eq!(n.note_text, "กดเ");
+        assert_eq!(n.reply, "❤️");
+        assert_eq!(preview_text(c), "ตอบกลับโน้ต: ❤️");
+        let m = Message::from_value(&json!({"message_id": "m", "chat_id": "c", "content": c}));
+        assert_eq!(m.caption(), "❤️");
+        assert!(note_reply("plain text").is_none());
+    }
+
+    #[test]
+    fn times_sort_as_strings_after_normalizing() {
+        let server = normalize_time("2026-12-02T12:03:47+07:00");
+        let local = normalize_time("2026-12-02T05:22:25.398Z");
+        assert_eq!(server, "2026-12-02T05:03:47.000Z");
+        assert!(local > server, "the later message must sort later");
+        assert_eq!(normalize_time("not a time"), "not a time");
+    }
+
+    #[test]
+    fn encrypted_envelopes_are_hidden() {
+        let env = r#"{"alg":"pinto.megolm.v1","sender_key":"k","ciphertext":"x"}"#;
+        assert!(is_encrypted_envelope(env));
+        assert!(is_encrypted_envelope(r#"{ "alg": "pinto.megolm.v1" }"#));
+        assert!(!is_encrypted_envelope(r#"{"a":1}"#));
+        assert_eq!(preview_text(env), ENCRYPTED_LABEL);
+        let m = Message::from_value(&json!({"message_id": "m", "chat_id": "c", "content": env}));
+        assert!(m.encrypted());
+        assert_eq!(m.caption(), "");
+    }
+
+    #[test]
+    fn stock_media_labels_are_not_captions() {
+        let img = Message::from_value(&json!({
+            "message_id": "m", "chat_id": "c", "message_type": "image",
+            "content": "ส่งรูปภาพ", "media": {"url": "u", "width": 640, "height": 480}
+        }));
+        assert_eq!(img.caption(), "");
+        assert_eq!(img.media_dims(), Some((640, 480)));
+        let gif = Message::from_value(&json!({
+            "message_id": "g", "chat_id": "c", "message_type": "image",
+            "content": "https://media0.giphy.com/media/x/giphy.gif?cid=1"
+        }));
+        assert_eq!(gif.caption(), "");
+        assert_eq!(
+            gif.image_url().as_deref(),
+            Some("https://media0.giphy.com/media/x/giphy.gif?cid=1")
+        );
+        let captioned = Message::from_value(&json!({
+            "message_id": "k", "chat_id": "c", "message_type": "image", "content": "ดูนี่"
+        }));
+        assert_eq!(captioned.caption(), "ดูนี่");
     }
 
     #[test]

@@ -49,6 +49,42 @@ pub enum ThemeMode {
     System,
 }
 
+/// Which chime plays for a new message (all synthesized in `sound.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifySound {
+    #[default]
+    Chime,
+    Pop,
+    Bell,
+    Bubble,
+    DingDong,
+    /// A little sung "ปิน-โต", the product's name as a melody.
+    Pinto,
+}
+
+impl NotifySound {
+    pub const ALL: [Self; 6] = [
+        Self::Pinto,
+        Self::Chime,
+        Self::Pop,
+        Self::Bell,
+        Self::Bubble,
+        Self::DingDong,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chime => "ติ๊ง",
+            Self::Pop => "ป๊อป",
+            Self::Bell => "ระฆัง",
+            Self::Bubble => "ฟอง",
+            Self::DingDong => "ดิงด่อง",
+            Self::Pinto => "ปินโต",
+        }
+    }
+}
+
 /// Chat wall behind the messages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,6 +102,11 @@ pub struct Settings {
     pub compact_mode: bool,
     pub notifications_enabled: bool,
     pub show_preview: bool,
+    /// Chime when a new-message notification shows.
+    pub sound_enabled: bool,
+    pub sound: NotifySound,
+    /// Closing the window keeps the app running in the tray.
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -76,6 +117,9 @@ impl Default for Settings {
             compact_mode: false,
             notifications_enabled: true,
             show_preview: true,
+            sound_enabled: true,
+            sound: NotifySound::Chime,
+            close_to_tray: true,
         }
     }
 }

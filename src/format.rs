@@ -103,6 +103,39 @@ pub fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+/// Lets long unbroken runs (IDs, URLs, tokens) wrap inside a bubble. The line
+/// breaker only splits at spaces and a few marks, so a 40-character ID would
+/// otherwise push the bubble past the window. Runs over 30 characters get a
+/// zero-width space after URL punctuation and at least every 24 characters.
+/// Display only: copy and edit use the original text.
+pub fn breakable(text: &str) -> String {
+    const ZWSP: char = '\u{200B}';
+    let mut out = String::with_capacity(text.len() + 16);
+    for (i, run) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        // Newlines and tabs end a run too.
+        let long = run
+            .split(|c: char| c.is_whitespace())
+            .any(|w| w.chars().count() > 30);
+        if !long {
+            out.push_str(run);
+            continue;
+        }
+        let mut since = 0;
+        for c in run.chars() {
+            out.push(c);
+            since = if c.is_whitespace() { 0 } else { since + 1 };
+            if since > 0 && (matches!(c, '-' | '/' | '?' | '&' | '=' | '_' | '.') || since >= 24) {
+                out.push(ZWSP);
+                since = 0;
+            }
+        }
+    }
+    out
+}
+
 /// `http(s)://` links in a message, with trailing punctuation trimmed.
 pub fn links(text: &str) -> Vec<String> {
     text.split_whitespace()
@@ -126,6 +159,15 @@ pub fn utc_now() -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_runs_get_break_points_short_text_stays() {
+        assert_eq!(breakable("สวัสดี ครับ"), "สวัสดี ครับ");
+        let id = "e1b3d5a0-9bc1-48d6-a203-3461c0ffee00ab12";
+        let out = breakable(id);
+        assert_eq!(out.replace('\u{200B}', ""), id);
+        assert!(out.split('\u{200B}').all(|part| part.chars().count() <= 24));
+    }
     use chrono::TimeZone;
 
     #[test]

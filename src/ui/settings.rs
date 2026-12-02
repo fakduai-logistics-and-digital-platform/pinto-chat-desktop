@@ -6,7 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::{
-    persist::ThemeMode,
+    persist::{NotifySound, ThemeMode},
     store::Store,
     theme::{Palette, PaletteExt},
     ui::widgets::{avatar, drag_region, icon, icon_button, tnum},
@@ -51,6 +51,56 @@ impl SettingsView {
                     .text_color(p.ink)
                     .child(title),
             )
+    }
+
+    /// The five sounds as a segmented control; a tap selects and plays it.
+    fn sound_control(
+        &self,
+        current: NotifySound,
+        cx: &mut Context<Self>,
+        p: &Palette,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(10.))
+            .bg(p.surface_muted)
+            .border_1()
+            .border_color(p.hairline)
+            .children(NotifySound::ALL.into_iter().map(|kind| {
+                let active = kind == current;
+                div()
+                    .id(SharedString::from(format!("sound-{kind:?}")))
+                    .h(px(28.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_size(px(13.))
+                    .when(active, |d| {
+                        d.bg(p.surface)
+                            .border_1()
+                            .border_color(p.divider)
+                            .text_color(p.ink)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!active, |d| {
+                        d.text_color(p.ink_secondary).hover(|s| s.text_color(p.ink))
+                    })
+                    .when(active, |d| {
+                        d.child(icon(IconName::Volume2, 14., p.primary_ink))
+                    })
+                    .child(kind.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        crate::sound::preview(kind);
+                        this.store
+                            .update(cx, |s, cx| s.update_settings(|st| st.sound = kind, cx));
+                    }))
+            }))
     }
 
     /// Segmented control: one surface, the chosen option lifted onto white.
@@ -196,7 +246,7 @@ impl Render for SettingsView {
                                         .flex()
                                         .items_center()
                                         .gap(px(16.))
-                                        .child(avatar(image, 48., &p))
+                                        .child(avatar(image, user.display_name(), 48., &p))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -303,6 +353,56 @@ impl Render for SettingsView {
                                                     this.store.update(cx, |s, cx| {
                                                         s.update_settings(
                                                             |st| st.show_preview = v,
+                                                            cx,
+                                                        )
+                                                    });
+                                                },
+                                            )),
+                                        &p,
+                                    ))
+                                    .child(Self::row(
+                                        "เสียงแจ้งเตือน",
+                                        Some("เล่นเสียงสั้นๆ เมื่อมีข้อความใหม่"),
+                                        Switch::new("sound")
+                                            .checked(settings.sound_enabled)
+                                            .on_click(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    let v = *checked;
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.update_settings(
+                                                            |st| st.sound_enabled = v,
+                                                            cx,
+                                                        )
+                                                    });
+                                                    // Let the switch be heard once when turned on.
+                                                    if v {
+                                                        let kind =
+                                                            this.store.read(cx).settings.sound;
+                                                        crate::sound::preview(kind);
+                                                    }
+                                                },
+                                            )),
+                                        &p,
+                                    ))
+                                    .when(settings.sound_enabled, |d| {
+                                        d.child(Self::row(
+                                            "เสียง",
+                                            Some("แตะเพื่อฟังและเลือก"),
+                                            self.sound_control(settings.sound, cx, &p),
+                                            &p,
+                                        ))
+                                    })
+                                    .child(Self::row(
+                                        "ทำงานต่อใน tray เมื่อปิดหน้าต่าง",
+                                        Some("ยังรับข้อความและแจ้งเตือนได้ เปิดกลับจากไอคอนใน tray"),
+                                        Switch::new("close-to-tray")
+                                            .checked(settings.close_to_tray)
+                                            .on_click(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    let v = *checked;
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.update_settings(
+                                                            |st| st.close_to_tray = v,
                                                             cx,
                                                         )
                                                     });
