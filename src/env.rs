@@ -57,7 +57,7 @@ impl Env {
 
     pub fn chat_ws_url(&self, token: &str) -> String {
         format!(
-            "{}/v1/ws/chat?token={}",
+            "{}/v1/ws/chat?token={}&protocol=v2",
             self.ws_base_url,
             urlencoding::encode(token)
         )

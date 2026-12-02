@@ -22,7 +22,7 @@ use crate::{
     models::{ChatType, Message, MessageStatus, MessageType, ReplyTarget},
     persist::Wallpaper,
     realtime::ConnectionState,
-    store::{Store, StoreEvent},
+    store::{QUICK_REACTIONS, Store, StoreEvent},
     theme::{Palette, PaletteExt},
     ui::widgets::{ICON, avatar, drag_region, icon, icon_button, tnum},
 };
@@ -48,6 +48,95 @@ impl MediaTab {
 /// Dark ink on the brand green keeps message text above 4.5:1.
 const ON_BUBBLE: u32 = 0x10281A;
 
+/// What the message menu needs to know about one message.
+#[derive(Clone)]
+struct MenuInfo {
+    message_id: String,
+    has_text: bool,
+    pinned: bool,
+    can_edit: bool,
+    can_unsend: bool,
+    can_forward: bool,
+}
+
+/// Chat picker shown in the forward dialog.
+struct ForwardPicker {
+    store: Entity<Store>,
+    exclude: String,
+    selected: Vec<String>,
+}
+
+impl Render for ForwardPicker {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.palette();
+        let chats = self.store.read(cx).forward_targets();
+        let rows: Vec<AnyElement> = chats
+            .into_iter()
+            .filter(|c| c.chat_id != self.exclude)
+            .map(|c| {
+                let id = c.chat_id.clone();
+                let on = self.selected.contains(&id);
+                let image = c
+                    .avatar_url
+                    .clone()
+                    .and_then(|u| self.store.update(cx, |s, cx| s.image(&u, cx)));
+                let hover = p.surface_muted;
+                div()
+                    .id(SharedString::from(format!("fwd-{id}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(avatar(image, 32., &p))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.))
+                            .text_color(p.ink)
+                            .child(c.display_name().to_string()),
+                    )
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .flex_none()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if on { p.primary } else { p.divider })
+                            .when(on, |d| d.bg(p.primary))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(on, |d| {
+                                d.child(icon(IconName::Check, 12., rgb(ON_BUBBLE).into()))
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(i) = this.selected.iter().position(|x| *x == id) {
+                            this.selected.remove(i);
+                        } else {
+                            this.selected.push(id.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .id("forward-list")
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .children(rows)
+    }
+}
+
 pub struct RoomView {
     store: Entity<Store>,
     composer: Entity<InputState>,
@@ -59,6 +148,10 @@ pub struct RoomView {
     anchor: Option<Pixels>,
     last_chat: Option<String>,
     panel: Option<MediaTab>,
+    /// The own message being edited in the composer.
+    editing: Option<String>,
+    /// Text after `@` at the end of the composer, in a group.
+    mention: Option<String>,
 }
 
 impl RoomView {
@@ -75,7 +168,14 @@ impl RoomView {
                         let cut: String = value.chars().take(MAX_MESSAGE_LENGTH).collect();
                         input.update(cx, |s, cx| s.set_value(cut, window, cx));
                     }
-                    this.on_typing(cx);
+                    this.mention = value
+                        .rsplit(char::is_whitespace)
+                        .next()
+                        .and_then(|w| w.strip_prefix('@'))
+                        .map(|q| q.to_lowercase());
+                    if this.editing.is_none() {
+                        this.on_typing(cx);
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -104,6 +204,8 @@ impl RoomView {
                 }
                 this.last_chat = selected;
                 this.reply = None;
+                this.editing = None;
+                this.mention = None;
                 this.composer
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 this.scroll_to_bottom(window, cx);
@@ -120,6 +222,8 @@ impl RoomView {
             stick_to_bottom: true,
             anchor: None,
             last_chat: None,
+            editing: None,
+            mention: None,
             panel: (cfg!(debug_assertions)
                 && std::env::var("PINTO_PREVIEW").is_ok_and(|v| v.contains("panel")))
             .then_some(MediaTab::Files),
@@ -170,6 +274,14 @@ impl RoomView {
         if text.is_empty() {
             return;
         }
+        self.mention = None;
+        if let Some(id) = self.editing.take() {
+            self.composer
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.store
+                .update(cx, |s, cx| s.edit_message(&chat_id, &id, text, cx));
+            return;
+        }
         let reply = self.reply.take().map(|r| r.message_id);
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -215,6 +327,135 @@ impl RoomView {
         self.reply = store.reply_target(&chat, message_id);
         self.composer.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
+    }
+
+    fn start_edit(&mut self, message_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let Some(chat) = store.selected_chat.clone() else {
+            return;
+        };
+        let Some(text) = store
+            .messages(&chat)
+            .iter()
+            .find(|m| m.message_id == message_id)
+            .map(|m| m.text().to_string())
+        else {
+            return;
+        };
+        self.reply = None;
+        self.editing = Some(message_id.to_string());
+        self.composer.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            self.composer
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn react(&mut self, message_id: &str, emoji: &str, cx: &mut Context<Self>) {
+        let (id, emoji) = (message_id.to_string(), emoji.to_string());
+        self.store.update(cx, |s, cx| {
+            if let Some(chat) = s.selected_chat.clone() {
+                s.react(&chat, &id, &emoji, cx);
+            }
+        });
+    }
+
+    /// Replaces the `@query` at the end of the composer with `@username `.
+    fn pick_mention(&mut self, handle: String, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.composer.read(cx).value().to_string();
+        let cut = value
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + value[i..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        let next = format!("{}@{handle} ", &value[..cut]);
+        self.mention = None;
+        self.composer.update(cx, |s, cx| {
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn confirm_unsend(&mut self, message_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let p = cx.palette();
+            let store = store.clone();
+            let id = message_id.clone();
+            dialog
+                .title("ยกเลิกข้อความนี้")
+                .w(px(400.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(p.ink_secondary)
+                        .child("ข้อความจะหายไปสำหรับทุกคนในแชท และจะแสดงว่ายกเลิกข้อความแล้ว"),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("ยกเลิกข้อความ")
+                        .ok_variant(ButtonVariant::Danger)
+                        .cancel_text("ไม่ใช่ตอนนี้")
+                        .show_cancel(true),
+                )
+                .footer(div())
+                .on_ok(move |_, _, cx| {
+                    let id = id.clone();
+                    store.update(cx, |s, cx| {
+                        if let Some(chat) = s.selected_chat.clone() {
+                            s.unsend_message(&chat, &id, cx);
+                        }
+                    });
+                    true
+                })
+        });
+    }
+
+    fn open_forward(&mut self, message_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(from) = self.store.read(cx).selected_chat.clone() else {
+            return;
+        };
+        let picker = cx.new(|_| ForwardPicker {
+            store: self.store.clone(),
+            exclude: String::new(),
+            selected: Vec::new(),
+        });
+        let store = self.store.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (store, picker, from, id) = (
+                store.clone(),
+                picker.clone(),
+                from.clone(),
+                message_id.clone(),
+            );
+            dialog
+                .title("ส่งต่อไปที่")
+                .w(px(420.))
+                .child(picker.clone())
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("ส่งต่อ")
+                        .cancel_text("ยกเลิก")
+                        .show_cancel(true),
+                )
+                .footer(div())
+                .on_ok(move |_, _, cx| {
+                    let to = picker.read(cx).selected.clone();
+                    if to.is_empty() {
+                        return false;
+                    }
+                    store.update(cx, |s, cx| s.forward(&from, &id, to, cx));
+                    true
+                })
+        });
     }
 
     fn copy(&mut self, message_id: &str, cx: &mut Context<Self>) {
@@ -364,7 +605,7 @@ impl RoomView {
                                 .text_size(px(12.))
                                 .line_height(px(16.))
                                 .text_color(p.ink_subtitle)
-                                .child(format!("ปักหมุดโดยคุณ · {who}")),
+                                .child(format!("ข้อความที่ปักหมุด · {who}")),
                         )
                         .child(
                             div()
@@ -676,54 +917,89 @@ impl RoomView {
 
     fn message_menu(
         this: WeakEntity<Self>,
-        message_id: String,
-        has_text: bool,
-        pinned: bool,
+        info: MenuInfo,
         menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
-        let (a, b, c, d) = (this.clone(), this.clone(), this.clone(), this);
-        let (ia, ib, ic, id) = (
-            message_id.clone(),
-            message_id.clone(),
-            message_id.clone(),
-            message_id,
-        );
-        menu.item(PopupMenuItem::new("ตอบกลับ").icon(IconName::Reply).on_click(
-            move |_, window, cx| {
-                a.update(cx, |v, cx| v.start_reply(&ia, window, cx)).ok();
-            },
-        ))
-        .item(
-            PopupMenuItem::new("คัดลอก")
-                .icon(IconName::Copy)
-                .disabled(!has_text)
-                .on_click(move |_, _, cx| {
-                    b.update(cx, |v, cx| v.copy(&ib, cx)).ok();
-                }),
-        )
-        .item(
-            PopupMenuItem::new(if pinned {
+        let on = |f: fn(&mut RoomView, &str, &mut Window, &mut Context<RoomView>)| {
+            let (room, id) = (this.clone(), info.message_id.clone());
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                room.update(cx, |v, cx| f(v, &id, window, cx)).ok();
+            }
+        };
+        let react_room = this.clone();
+        let react_id = info.message_id.clone();
+        let mut menu = if info.can_forward {
+            menu.submenu_with_icon(
+                Some(IconName::HeartPlus.into()),
+                "รีแอคชัน",
+                window,
+                cx,
+                move |mut sub, _, _| {
+                    for emoji in QUICK_REACTIONS {
+                        let (room, id) = (react_room.clone(), react_id.clone());
+                        sub = sub.item(PopupMenuItem::new(emoji).on_click(move |_, _, cx| {
+                            room.update(cx, |v, cx| v.react(&id, emoji, cx)).ok();
+                        }));
+                    }
+                    sub
+                },
+            )
+        } else {
+            menu
+        };
+        menu = menu
+            .item(
+                PopupMenuItem::new("ตอบกลับ")
+                    .icon(IconName::Reply)
+                    .on_click(on(|v, id, w, cx| v.start_reply(id, w, cx))),
+            )
+            .item(
+                PopupMenuItem::new("คัดลอก")
+                    .icon(IconName::Copy)
+                    .disabled(!info.has_text)
+                    .on_click(on(|v, id, _, cx| v.copy(id, cx))),
+            );
+        if info.can_edit {
+            menu = menu.item(
+                PopupMenuItem::new("แก้ไข")
+                    .icon(IconName::Pencil)
+                    .on_click(on(|v, id, w, cx| v.start_edit(id, w, cx))),
+            );
+        }
+        if info.can_forward {
+            menu = menu.item(
+                PopupMenuItem::new("ส่งต่อ")
+                    .icon(IconName::Forward)
+                    .on_click(on(|v, id, w, cx| v.open_forward(id.to_string(), w, cx))),
+            );
+        }
+        menu = menu.item(
+            PopupMenuItem::new(if info.pinned {
                 "เลิกปักหมุด"
             } else {
                 "ปักหมุด"
             })
-            .icon(if pinned {
+            .icon(if info.pinned {
                 IconName::PinOff
             } else {
                 IconName::Pin
             })
-            .on_click(move |_, _, cx| {
-                d.update(cx, |v, cx| v.toggle_pin(&id, cx)).ok();
-            }),
-        )
-        .separator()
-        .item(
-            PopupMenuItem::new("ลบ")
+            .on_click(on(|v, id, _, cx| v.toggle_pin(id, cx))),
+        );
+        menu = menu.separator();
+        if info.can_unsend {
+            menu = menu.item(
+                PopupMenuItem::new("ยกเลิกข้อความ")
+                    .icon(IconName::Undo2)
+                    .on_click(on(|v, id, w, cx| v.confirm_unsend(id.to_string(), w, cx))),
+            );
+        }
+        menu.item(
+            PopupMenuItem::new("ลบจากเครื่องนี้")
                 .icon(IconName::Trash)
-                .on_click(move |_, window, cx| {
-                    let id = ic.clone();
-                    c.update(cx, |v, cx| v.confirm_delete(id, window, cx)).ok();
-                }),
+                .on_click(on(|v, id, w, cx| v.confirm_delete(id.to_string(), w, cx))),
         )
     }
 
@@ -769,6 +1045,11 @@ impl RoomView {
         let chat = store.selected().cloned();
         let connection = store.connection;
         let typing = chat.as_ref().is_some_and(|c| store.is_typing(&c.chat_id));
+        let online = chat.as_ref().is_some_and(|c| store.chat_online(c));
+        let member_count = chat
+            .as_ref()
+            .map(|c| store.members(&c.chat_id).len())
+            .unwrap_or(0);
         let image = chat
             .as_ref()
             .and_then(|c| c.avatar_url.clone())
@@ -782,11 +1063,19 @@ impl RoomView {
             ("ออฟไลน์ · ข้อความจะส่งเมื่อเชื่อมต่อได้".to_string(), p.ink_subtitle)
         } else if typing {
             ("กำลังพิมพ์…".to_string(), p.primary_ink)
-        } else if chat
-            .as_ref()
-            .is_some_and(|c| c.chat_type == ChatType::Group)
-        {
-            ("กลุ่ม".to_string(), p.ink_subtitle)
+        } else if online {
+            ("ออนไลน์".to_string(), p.primary_ink)
+        } else if let Some(c) = chat.as_ref().filter(|c| c.chat_type == ChatType::Group) {
+            let _ = c;
+            let n = member_count;
+            (
+                if n > 0 {
+                    format!("กลุ่ม · สมาชิก {n} คน")
+                } else {
+                    "กลุ่ม".to_string()
+                },
+                p.ink_subtitle,
+            )
         } else {
             ("แชทส่วนตัว".to_string(), p.ink_subtitle)
         };
@@ -1016,6 +1305,12 @@ impl RoomView {
             .and_then(|r| store.reply_target(&m.chat_id, r));
         let reply_pending = m.reply_to.is_some() && reply.is_none();
         let group = store.chat_type(&m.chat_id) == Some(ChatType::Group);
+        let can_edit = store.can_edit(m);
+        let me = store
+            .user
+            .as_ref()
+            .map(|u| u.user_id.clone())
+            .unwrap_or_default();
         let sender_avatar = m.sender().avatar_url;
         let avatar_img = (!own && !compact)
             .then_some(sender_avatar)
@@ -1037,6 +1332,20 @@ impl RoomView {
         let unsent = m.unsent();
         let has_text = !unsent && !m.text().is_empty();
         let failed = m.status == MessageStatus::Failed;
+        let sent = matches!(
+            m.status,
+            MessageStatus::Sent | MessageStatus::Delivered | MessageStatus::Read
+        );
+        let info = MenuInfo {
+            message_id: m.message_id.clone(),
+            has_text,
+            pinned,
+            can_edit,
+            can_unsend: own && sent && !unsent,
+            can_forward: sent && !unsent,
+        };
+        let reactions = m.reactions();
+        let readers = m.read_by_others().len();
 
         let mut bubble = div()
             .max_w_full()
@@ -1061,6 +1370,19 @@ impl RoomView {
                 .when(compact, |d| d.rounded_tl(tail))
         };
 
+        if m.forwarded() && !unsent {
+            bubble = bubble.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(meta)
+                    .child(icon(IconName::Forward, 12., meta))
+                    .child("ส่งต่อ"),
+            );
+        }
         if !own && !compact && group {
             bubble = bubble.child(
                 div()
@@ -1161,15 +1483,49 @@ impl RoomView {
                     .text_color(meta)
                     .font_features(tnum())
                     .when(m.is_edited && !unsent, |d| d.child("แก้ไขแล้ว ·"))
+                    .when(own && group && readers > 0, |d| {
+                        d.child(format!("อ่านแล้ว {readers} ·"))
+                    })
                     .child(format::time(&m.created_at))
                     .when(own, |d| d.child(self.status_mark(m, meta))),
             );
         }
 
         let room = cx.entity().downgrade();
-        let id = m.message_id.clone();
         let menu_room = room.clone();
-        let menu_id = id.clone();
+        let menu_info = info.clone();
+        let chips = (!reactions.is_empty() && !unsent).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .mt(px(4.))
+                .when(own, |d| d.justify_end())
+                .children(reactions.into_iter().map(|(emoji, users)| {
+                    let mine = users.contains(&me);
+                    let (id, e) = (m.message_id.clone(), emoji.clone());
+                    let hover = p.surface_muted;
+                    div()
+                        .id(SharedString::from(format!("rx-{}-{emoji}", m.message_id)))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if mine { p.primary } else { p.hairline })
+                        .bg(if mine { p.primary_tint } else { p.surface })
+                        .hover(move |s| s.bg(hover))
+                        .text_size(px(12.))
+                        .text_color(p.ink_secondary)
+                        .font_features(tnum())
+                        .child(emoji)
+                        .when(users.len() > 1, |d| d.child(users.len().to_string()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.react(&id, &e, cx)))
+                }))
+        });
 
         div()
             .id(SharedString::from(format!("msg-{}", m.message_id)))
@@ -1219,23 +1575,24 @@ impl RoomView {
                                         .rounded(px(12.))
                                         .icon(icon(IconName::Ellipsis, 14., p.ink_secondary))
                                         .dropdown_menu(
-                                            move |menu, _, _| {
+                                            move |menu, window, cx| {
                                                 Self::message_menu(
                                                     menu_room.clone(),
-                                                    menu_id.clone(),
-                                                    has_text,
-                                                    pinned,
+                                                    menu_info.clone(),
                                                     menu,
+                                                    window,
+                                                    cx,
                                                 )
                                             },
                                         ),
                                     ),
                             ),
                     )
+                    .children(chips)
                     .when(failed, |d| d.child(self.retry_line(m, cx, p))),
             )
-            .context_menu(move |menu, _, _| {
-                Self::message_menu(room.clone(), id.clone(), has_text, pinned, menu)
+            .context_menu(move |menu, window, cx| {
+                Self::message_menu(room.clone(), info.clone(), menu, window, cx)
             })
             .into_any_element()
     }
@@ -1372,6 +1729,31 @@ impl RoomView {
 
     fn render_composer(&self, cx: &mut Context<Self>, p: &Palette) -> impl IntoElement {
         let has_text = !self.composer.read(cx).value().trim().is_empty();
+        let store = self.store.read(cx);
+        let me = store.user.as_ref().map(|u| u.user_id.clone());
+        let suggestions: Vec<(String, String)> = match (&self.mention, &store.selected_chat) {
+            (Some(q), Some(chat)) if store.chat_type(chat) == Some(ChatType::Group) => store
+                .members(chat)
+                .iter()
+                .filter(|u| Some(&u.user_id) != me.as_ref())
+                .filter(|u| {
+                    q.is_empty()
+                        || u.username.to_lowercase().contains(q.as_str())
+                        || u.name.to_lowercase().contains(q.as_str())
+                })
+                .take(6)
+                .map(|u| {
+                    let handle = if u.username.is_empty() {
+                        u.name.replace(' ', "")
+                    } else {
+                        u.username.clone()
+                    };
+                    (u.display_name().to_string(), handle)
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let editing = self.editing.is_some();
         div()
             .flex_none()
             .px(px(24.))
@@ -1381,6 +1763,76 @@ impl RoomView {
             .flex_col()
             .items_center()
             .gap(px(8.))
+            .when(!suggestions.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .max_w(px(768.))
+                        .p(px(4.))
+                        .rounded(px(10.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .flex()
+                        .flex_col()
+                        .children(suggestions.into_iter().map(|(name, handle)| {
+                            let hover = p.surface_muted;
+                            let pick = handle.clone();
+                            div()
+                                .id(SharedString::from(format!("mention-{handle}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .child(icon(IconName::AtSign, 14., p.ink_subtitle))
+                                .child(div().text_size(px(14.)).text_color(p.ink).child(name))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.ink_subtitle)
+                                        .child(format!("@{handle}")),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.pick_mention(pick.clone(), window, cx)
+                                }))
+                        })),
+                )
+            })
+            .when(editing, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .max_w(px(768.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .child(icon(IconName::Pencil, 16., p.primary_ink))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.primary_ink)
+                                .child("แก้ไขข้อความ · กด Enter เพื่อบันทึก"),
+                        )
+                        .child(
+                            icon_button("cancel-edit", IconName::X, 28., p.ink_subtitle, p)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
+                                ),
+                        ),
+                )
+            })
             .when_some(self.reply.clone(), |d, r| {
                 d.child(
                     div()
@@ -1438,11 +1890,13 @@ impl RoomView {
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.divider)
-                    .child(
-                        icon_button("attach", IconName::Paperclip, 32., p.ink_secondary, p)
-                            .rounded_full()
-                            .on_click(cx.listener(|this, _, _, cx| this.attach(cx))),
-                    )
+                    .when(!editing, |d| {
+                        d.child(
+                            icon_button("attach", IconName::Paperclip, 32., p.ink_secondary, p)
+                                .rounded_full()
+                                .on_click(cx.listener(|this, _, _, cx| this.attach(cx))),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -1463,7 +1917,11 @@ impl RoomView {
                                 d.bg(p.primary).cursor_pointer().hover(move |s| s.bg(hover))
                             })
                             .child(icon(
-                                IconName::SendHorizontal,
+                                if editing {
+                                    IconName::Check
+                                } else {
+                                    IconName::SendHorizontal
+                                },
                                 ICON,
                                 if has_text {
                                     rgb(ON_BUBBLE).into()

@@ -6,7 +6,7 @@
 //! a channel and are applied here on the UI thread, writing SQLite first.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -31,6 +31,12 @@ use crate::{
 /// Auto-resend only what was written recently and has not kept failing.
 const OUTBOX_MAX_AGE_HOURS: i64 = 24;
 const OUTBOX_MAX_AUTO_RETRIES: i64 = 5;
+/// v2 events remembered for de-duplication.
+const SEEN_EVENTS: usize = 500;
+/// How often presence is asked for the people in the chat list.
+const PRESENCE_EVERY_SECS: u64 = 60;
+/// Quick reactions offered in the message menu, as in the mobile app.
+pub const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -102,8 +108,15 @@ pub struct Store {
     pub connection: ConnectionState,
     socket: Option<SocketHandle>,
     flushing: bool,
-    /// Pinned message per chat (`None` = loaded, nothing pinned).
-    pinned: HashMap<String, Option<String>>,
+    /// Pinned message per chat from the server (`None` = loaded, nothing pinned).
+    pinned: HashMap<String, Option<Message>>,
+    /// Members per chat, from the chat details.
+    members: HashMap<String, Vec<UserProfile>>,
+    /// Online state by user id.
+    online: HashMap<String, bool>,
+    seen_events: VecDeque<String>,
+    seen_set: HashSet<String>,
+    presence_started: bool,
     images: HashMap<String, RemoteImage>,
     search_epoch: u64,
 }
@@ -171,6 +184,11 @@ impl Store {
             socket: None,
             flushing: false,
             pinned: HashMap::new(),
+            members: HashMap::new(),
+            online: HashMap::new(),
+            seen_events: VecDeque::new(),
+            seen_set: HashSet::new(),
+            presence_started: false,
             images: HashMap::new(),
             search_epoch: 0,
         };
@@ -182,6 +200,43 @@ impl Store {
 
     fn db(&self) -> Option<&Db> {
         self.db.as_ref()
+    }
+
+    /// Preview mode: actions apply locally and never reach the network.
+    fn preview() -> bool {
+        cfg!(debug_assertions) && std::env::var("PINTO_PREVIEW").is_ok()
+    }
+
+    /// Runs `call` on the background executor; on failure shows `what` with the
+    /// error and runs `undo` on the store. Preview mode skips the call.
+    fn remote<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        call: impl FnOnce(Api) -> Result<T, ApiError> + Send + 'static,
+        undo: impl FnOnce(&mut Self, &ApiError, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if Self::preview() {
+            return;
+        }
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { call(api) }).await;
+            if let Err(e) = result {
+                log::warn!("{what}: {e}");
+                this.update(cx, |this, cx| {
+                    undo(this, &e, cx);
+                    let text = match e.code.as_deref() {
+                        Some("PIN_LIMIT") => "ปักหมุดแชทได้สูงสุด 5 แชท".to_string(),
+                        _ => format!("{what}ไม่สำเร็จ: {e}"),
+                    };
+                    cx.emit(StoreEvent::Toast(text.into()));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     // ---- auth -----------------------------------------------------------
@@ -294,6 +349,7 @@ impl Store {
         self.load_chats(true, cx);
         self.connect_socket(cx);
         self.flush_outbox(cx);
+        self.start_presence(cx);
         cx.emit(StoreEvent::SignedIn);
         cx.notify();
     }
@@ -381,6 +437,11 @@ impl Store {
             c.is_pinned = pinned;
             self.chats.insert(id.into(), c);
         }
+        if let Some(c) = self.chats.get_mut("c1") {
+            c.raw_json = serde_json::json!({"chat_id": "c1", "chat_type": "direct",
+                "participants": [{"user_id": "me"}, {"user_id": "u-ploy", "name": "พลอยไพลิน ศรีสุข"}]})
+            .to_string();
+        }
         let thread = [
             ("p", "เช้านี้ส่งไฟล์สรุปยอดให้แล้วนะ ดูทันไหม", 60 * 26, None),
             ("me", "เห็นแล้ว ขอบคุณมาก", 60 * 25, None),
@@ -430,8 +491,28 @@ impl Store {
         }));
         file.status = MessageStatus::Sent;
         msgs.insert(1, file);
+        // Reactions, a reader and a forwarded row, so the preview shows them.
+        if let Some(m) = msgs.iter_mut().find(|m| m.message_id == "m4") {
+            m.set_reactions(serde_json::json!([
+                {"user_id": "me", "emoji": "👍"}, {"user_id": "u-ploy", "emoji": "👍"},
+                {"user_id": "u-ploy", "emoji": "❤️"}
+            ]));
+        }
+        if let Some(m) = msgs.iter_mut().find(|m| m.message_id == "m6") {
+            m.add_reader("u-ploy", &at(20));
+        }
+        if let Some(m) = msgs.iter_mut().find(|m| m.message_id == "m9") {
+            m.patch_raw(|o| {
+                o.insert(
+                    "forwarded_from".into(),
+                    serde_json::json!({"chat_id": "c2", "message_id": "x"}),
+                );
+            });
+        }
+        let pin = msgs.iter().find(|m| m.message_id == "m3").cloned();
         self.messages.insert("c1".into(), msgs);
-        self.pinned.insert("c1".into(), Some("m3".into()));
+        self.pinned.insert("c1".into(), pin);
+        self.online.insert("u-ploy".into(), true);
         self.friends = [
             ("u-ploy", "ploy.s", "พลอยไพลิน ศรีสุข"),
             ("u-kamol", "kamonwan.j", "กมลวรรณ ใจดี"),
@@ -664,7 +745,7 @@ impl Store {
         }
         self.selected_chat = chat_id.clone();
         if let Some(id) = chat_id {
-            self.load_pin(&id);
+            self.load_detail(&id, cx);
             self.load_messages(&id, cx);
             self.mark_read(&id, cx);
         }
@@ -854,9 +935,82 @@ impl Store {
         .detach();
     }
 
-    // ---- local-only chat features --------------------------------------
-    // Mute, pin and export live in SQLite on this device; nothing is sent
-    // to the server, so they do not follow the account to other devices.
+    // ---- chat details, mute, pin ----------------------------------------
+    // Mute, chat pins and the pinned message are kept on the server, so they
+    // follow the account to the phone. Wallpaper and export stay local.
+
+    /// `GET /v1/chats/{id}` on open: members, mute and the pinned message.
+    fn load_detail(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if Self::preview() {
+            return;
+        }
+        let api = self.api.clone();
+        let id = chat_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let fetch = id.clone();
+            let result = cx
+                .background_spawn(async move { api.chat_detail(&fetch) })
+                .await;
+            let Ok(v) = result else {
+                if let Err(e) = result {
+                    log::warn!("chat detail {id}: {e}");
+                }
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.apply_detail(&id, &v);
+                this.refresh_presence(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn apply_detail(&mut self, chat_id: &str, v: &Value) {
+        let members: Vec<UserProfile> = v
+            .get("participants")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let mut u = UserProfile::from_value(p)?;
+                if u.profile_image.is_none() {
+                    u.profile_image = crate::models::s(p, "avatar");
+                }
+                Some(u)
+            })
+            .collect();
+        if let Some(chat) = self.chats.get_mut(chat_id) {
+            if let Some(m) = v.get("is_muted").and_then(Value::as_bool) {
+                chat.is_muted = m;
+            }
+            if v.get("participants").is_some_and(Value::is_array) {
+                let mut raw: Value =
+                    serde_json::from_str(&chat.raw_json).unwrap_or_else(|_| serde_json::json!({}));
+                if let Some(o) = raw.as_object_mut() {
+                    o.insert("participants".into(), v["participants"].clone());
+                }
+                chat.raw_json = raw.to_string();
+            }
+            let updated = chat.clone();
+            if let Some(db) = self.db() {
+                let _ = db.upsert_chats(std::slice::from_ref(&updated));
+            }
+        }
+        if !members.is_empty() {
+            self.members.insert(chat_id.to_string(), members);
+        }
+        let pin = v
+            .get("pinned_message")
+            .and_then(|p| pinned_from(p, chat_id));
+        self.pinned.insert(chat_id.to_string(), pin);
+    }
+
+    /// Members known for a chat (empty until its details load).
+    pub fn members(&self, chat_id: &str) -> &[UserProfile] {
+        self.members.get(chat_id).map(Vec::as_slice).unwrap_or(&[])
+    }
 
     pub fn toggle_mute(&mut self, chat_id: &str, cx: &mut Context<Self>) {
         let Some(chat) = self.chats.get_mut(chat_id) else {
@@ -876,32 +1030,128 @@ impl Store {
             .into(),
         ));
         cx.notify();
+        let id = chat_id.to_string();
+        self.remote(
+            "ตั้งค่าการแจ้งเตือน",
+            {
+                let id = id.clone();
+                move |api| api.set_muted(&id, muted)
+            },
+            move |this, _, _| {
+                if let Some(c) = this.chats.get_mut(&id) {
+                    c.is_muted = !muted;
+                }
+                if let Some(db) = this.db() {
+                    let _ = db.set_chat_muted(&id, !muted);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Pins a chat to the top of the list for me (the server allows five).
+    pub fn toggle_pin_chat(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.get_mut(chat_id) else {
+            return;
+        };
+        let pinned = !chat.is_pinned;
+        if pinned
+            && self
+                .chats
+                .values()
+                .filter(|c| c.is_pinned && !c.is_deleted)
+                .count()
+                >= 5
+        {
+            cx.emit(StoreEvent::Toast("ปักหมุดแชทได้สูงสุด 5 แชท".into()));
+            return;
+        }
+        self.set_chat_pinned(chat_id, pinned);
+        cx.notify();
+        let id = chat_id.to_string();
+        self.remote(
+            if pinned {
+                "ปักหมุดแชท"
+            } else {
+                "เลิกปักหมุดแชท"
+            },
+            {
+                let id = id.clone();
+                move |api| api.pin_chat(&id, pinned)
+            },
+            move |this, _, _| this.set_chat_pinned(&id, !pinned),
+            cx,
+        );
+    }
+
+    fn set_chat_pinned(&mut self, chat_id: &str, pinned: bool) {
+        if let Some(chat) = self.chats.get_mut(chat_id) {
+            chat.is_pinned = pinned;
+            let updated = chat.clone();
+            if let Some(db) = self.db() {
+                let _ = db.upsert_chats(std::slice::from_ref(&updated));
+            }
+        }
+    }
+
+    /// Removes the chat from my list on every device.
+    pub fn delete_chat(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.get_mut(chat_id) else {
+            return;
+        };
+        chat.is_deleted = true;
+        let updated = chat.clone();
+        if let Some(db) = self.db() {
+            let _ = db.upsert_chats(std::slice::from_ref(&updated));
+        }
+        if self.selected_chat.as_deref() == Some(chat_id) {
+            self.selected_chat = None;
+        }
+        cx.emit(StoreEvent::Toast("ลบแชทแล้ว".into()));
+        cx.notify();
+        let id = chat_id.to_string();
+        self.remote(
+            "ลบแชท",
+            {
+                let id = id.clone();
+                move |api| api.delete_chat(&id)
+            },
+            move |this, _, _| {
+                if let Some(c) = this.chats.get_mut(&id) {
+                    c.is_deleted = false;
+                    let updated = c.clone();
+                    if let Some(db) = this.db() {
+                        let _ = db.upsert_chats(std::slice::from_ref(&updated));
+                    }
+                }
+            },
+            cx,
+        );
     }
 
     pub fn pinned_message(&self, chat_id: &str) -> Option<Message> {
-        let id = self.pinned.get(chat_id)?.clone()?;
-        self.messages(chat_id)
-            .iter()
-            .find(|m| m.message_id == id)
-            .cloned()
-            .or_else(|| self.db()?.message(&id).ok().flatten())
+        let pin = self.pinned.get(chat_id)?.clone()?;
+        // Prefer the loaded row: it carries later edits and unsends.
+        Some(
+            self.messages(chat_id)
+                .iter()
+                .find(|m| m.message_id == pin.message_id)
+                .cloned()
+                .unwrap_or(pin),
+        )
     }
 
-    fn load_pin(&mut self, chat_id: &str) {
-        if !self.pinned.contains_key(chat_id) {
-            let id = self
-                .db()
-                .and_then(|db| db.meta_get(&format!("pin:{chat_id}")).ok().flatten());
-            self.pinned.insert(chat_id.to_string(), id);
-        }
-    }
-
+    /// Pins `message_id` for everyone in the chat, or unpins with `None`.
     pub fn set_pin(&mut self, chat_id: &str, message_id: Option<String>, cx: &mut Context<Self>) {
-        if let Some(db) = self.db() {
-            let _ = db.meta_set(&format!("pin:{chat_id}"), message_id.as_deref());
-        }
-        let pinned = message_id.is_some();
-        self.pinned.insert(chat_id.to_string(), message_id);
+        let previous = self.pinned.get(chat_id).cloned().flatten();
+        let next = message_id.as_deref().and_then(|id| {
+            self.messages(chat_id)
+                .iter()
+                .find(|m| m.message_id == id)
+                .cloned()
+        });
+        let pinned = next.is_some();
+        self.pinned.insert(chat_id.to_string(), next);
         cx.emit(StoreEvent::Toast(
             if pinned {
                 "ปักหมุดข้อความแล้ว"
@@ -911,10 +1161,332 @@ impl Store {
             .into(),
         ));
         cx.notify();
+        let id = chat_id.to_string();
+        self.remote(
+            if pinned {
+                "ปักหมุดข้อความ"
+            } else {
+                "เลิกปักหมุด"
+            },
+            {
+                let id = id.clone();
+                move |api| match message_id {
+                    Some(m) => api.pin_message(&id, &m),
+                    None => api.unpin_message(&id),
+                }
+            },
+            move |this, _, _| {
+                this.pinned.insert(id, previous);
+            },
+            cx,
+        );
     }
 
     pub fn is_pinned(&self, chat_id: &str, message_id: &str) -> bool {
-        self.pinned.get(chat_id).and_then(|p| p.as_deref()) == Some(message_id)
+        self.pinned
+            .get(chat_id)
+            .and_then(|p| p.as_ref())
+            .is_some_and(|m| m.message_id == message_id)
+    }
+
+    // ---- message actions ------------------------------------------------
+
+    fn find_message(&self, chat_id: &str, message_id: &str) -> Option<Message> {
+        self.messages(chat_id)
+            .iter()
+            .find(|m| m.message_id == message_id)
+            .cloned()
+            .or_else(|| self.db()?.message(message_id).ok().flatten())
+    }
+
+    /// Applies `f` to a message in memory and in SQLite.
+    fn update_message(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        f: impl Fn(&mut Message),
+    ) -> bool {
+        let mut found = false;
+        if let Some(m) = self
+            .messages
+            .get_mut(chat_id)
+            .and_then(|l| l.iter_mut().find(|m| m.message_id == message_id))
+        {
+            f(m);
+            found = true;
+        }
+        if let Some(pin) = self
+            .pinned
+            .get_mut(chat_id)
+            .and_then(|p| p.as_mut())
+            .filter(|p| p.message_id == message_id)
+        {
+            f(pin);
+        }
+        if let Some(db) = self.db()
+            && let Ok(Some(mut m)) = db.message(message_id)
+        {
+            f(&mut m);
+            let _ = db.upsert_message(&m);
+            found = true;
+        }
+        found
+    }
+
+    /// Own text messages only, as on the phone.
+    pub fn can_edit(&self, m: &Message) -> bool {
+        self.is_self(m)
+            && m.message_type == MessageType::Text
+            && !m.unsent()
+            && matches!(
+                m.status,
+                MessageStatus::Sent | MessageStatus::Delivered | MessageStatus::Read
+            )
+    }
+
+    pub fn edit_message(
+        &mut self,
+        chat_id: &str,
+        message_id: &str,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        let content = content.trim().to_string();
+        let Some(old) = self.find_message(chat_id, message_id) else {
+            return;
+        };
+        if content.is_empty() || old.content.as_deref() == Some(content.as_str()) {
+            return;
+        }
+        self.update_message(chat_id, message_id, |m| m.apply_edit(&content));
+        cx.notify();
+        let (chat, id) = (chat_id.to_string(), message_id.to_string());
+        self.remote(
+            "แก้ไขข้อความ",
+            {
+                let (chat, id) = (chat.clone(), id.clone());
+                move |api| api.edit_message(&chat, &id, &content)
+            },
+            move |this, _, _| {
+                this.update_message(&chat, &id, |m| {
+                    m.content = old.content.clone();
+                    m.is_edited = old.is_edited;
+                    m.raw_json = old.raw_json.clone();
+                });
+            },
+            cx,
+        );
+    }
+
+    /// Unsends for everyone in the chat.
+    pub fn unsend_message(&mut self, chat_id: &str, message_id: &str, cx: &mut Context<Self>) {
+        let Some(old) = self.find_message(chat_id, message_id) else {
+            return;
+        };
+        self.update_message(chat_id, message_id, Message::mark_unsent);
+        cx.notify();
+        let (chat, id) = (chat_id.to_string(), message_id.to_string());
+        self.remote(
+            "ยกเลิกข้อความ",
+            {
+                let (chat, id) = (chat.clone(), id.clone());
+                move |api| api.unsend_message(&chat, &id)
+            },
+            move |this, _, _| {
+                this.update_message(&chat, &id, |m| {
+                    m.content = old.content.clone();
+                    m.media_url = old.media_url.clone();
+                    m.raw_json = old.raw_json.clone();
+                });
+            },
+            cx,
+        );
+    }
+
+    /// Toggles my reaction; one emoji per person, so a new one replaces mine.
+    pub fn react(&mut self, chat_id: &str, message_id: &str, emoji: &str, cx: &mut Context<Self>) {
+        let Some(me) = self.user.as_ref().map(|u| u.user_id.clone()) else {
+            return;
+        };
+        let Some(old) = self.find_message(chat_id, message_id) else {
+            return;
+        };
+        let next = toggle_reaction(&old.raw(), &me, emoji);
+        self.update_message(chat_id, message_id, |m| m.set_reactions(next.clone()));
+        cx.notify();
+        if Self::preview() {
+            return;
+        }
+        let api = self.api.clone();
+        let (chat, id, emoji) = (
+            chat_id.to_string(),
+            message_id.to_string(),
+            emoji.to_string(),
+        );
+        cx.spawn(async move |this, cx| {
+            let (c, i) = (chat.clone(), id.clone());
+            let result = cx
+                .background_spawn(async move { api.react(&c, &i, &emoji) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(Some(server)) => {
+                        this.update_message(&chat, &id, |m| m.set_reactions(server.clone()));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let before = old
+                            .raw()
+                            .get("reactions")
+                            .cloned()
+                            .unwrap_or(Value::Array(vec![]));
+                        this.update_message(&chat, &id, |m| m.set_reactions(before.clone()));
+                        cx.emit(StoreEvent::Toast(format!("ส่งรีแอคชันไม่สำเร็จ: {e}").into()));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Forwards a message into each chat in `to`.
+    pub fn forward(
+        &mut self,
+        from_chat: &str,
+        message_id: &str,
+        to: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if to.is_empty() {
+            return;
+        }
+        let n = to.len();
+        if Self::preview() {
+            cx.emit(StoreEvent::Toast(format!("ส่งต่อไป {n} แชทแล้ว").into()));
+            return;
+        }
+        let api = self.api.clone();
+        let (from, id) = (from_chat.to_string(), message_id.to_string());
+        cx.spawn(async move |this, cx| {
+            let failed = cx
+                .background_spawn(async move {
+                    to.iter()
+                        .filter(|chat| api.forward(chat, &from, &id).is_err())
+                        .count()
+                })
+                .await;
+            this.update(cx, |_, cx| {
+                let text = if failed == 0 {
+                    format!("ส่งต่อไป {n} แชทแล้ว")
+                } else {
+                    format!("ส่งต่อไม่สำเร็จ {failed} จาก {n} แชท")
+                };
+                cx.emit(StoreEvent::Toast(text.into()));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Chats a message can be forwarded to, newest first.
+    pub fn forward_targets(&self) -> Vec<Chat> {
+        let mut list: Vec<Chat> = self
+            .chats
+            .values()
+            .filter(|c| !c.is_deleted)
+            .cloned()
+            .collect();
+        list.sort_by_key(|c| std::cmp::Reverse(c.sort_time()));
+        list
+    }
+
+    // ---- presence -------------------------------------------------------
+
+    pub fn is_online(&self, user_id: &str) -> bool {
+        self.online.get(user_id).copied().unwrap_or(false)
+    }
+
+    /// The other person in a direct chat is online.
+    pub fn chat_online(&self, chat: &Chat) -> bool {
+        let Some(me) = self.user.as_ref() else {
+            return false;
+        };
+        chat.partner_id(&me.user_id)
+            .is_some_and(|p| self.is_online(&p))
+    }
+
+    fn start_presence(&mut self, cx: &mut Context<Self>) {
+        if self.presence_started {
+            return;
+        }
+        self.presence_started = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.phase == Phase::SignedIn {
+                            this.refresh_presence(cx);
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(PRESENCE_EVERY_SECS))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Asks who is online among direct-chat partners near the top of the list
+    /// and the members of the open chat (at most 50 people).
+    fn refresh_presence(&mut self, cx: &mut Context<Self>) {
+        if Self::preview() {
+            return;
+        }
+        let Some(me) = self.user.as_ref().map(|u| u.user_id.clone()) else {
+            return;
+        };
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(open) = &self.selected_chat {
+            ids.extend(
+                self.members(open)
+                    .iter()
+                    .map(|u| u.user_id.clone())
+                    .filter(|u| *u != me),
+            );
+        }
+        for c in self.sorted_chats().iter().take(40) {
+            if let Some(p) = c.partner_id(&me)
+                && !ids.contains(&p)
+            {
+                ids.push(p);
+            }
+        }
+        ids.truncate(50);
+        if ids.is_empty() {
+            return;
+        }
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { api.online_status(&ids) })
+                .await;
+            if let Ok(list) = result {
+                this.update(cx, |this, cx| {
+                    for (id, on) in list {
+                        this.online.insert(id, on);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     /// Everything stored for a chat, for the media panel and export. Falls
@@ -1194,6 +1766,7 @@ impl Store {
         let Some(user) = self.user.clone() else {
             return;
         };
+        let mentions = self.mentions_in(chat_id, &content);
         let temp = Message::temp(
             chat_id,
             &user.user_id,
@@ -1218,24 +1791,56 @@ impl Store {
         self.push_message(temp.clone());
         cx.emit(StoreEvent::MessagesAppended);
         cx.notify();
-        self.dispatch_text(outbox, temp.created_at.clone(), cx);
+        self.dispatch_text(outbox, temp.created_at.clone(), mentions, cx);
     }
 
-    fn send_request(api: &Api, item: &OutboxItem) -> Result<Value, ApiError> {
+    /// User ids of the chat's members named as `@username` or `@name` in `text`.
+    pub fn mentions_in(&self, chat_id: &str, text: &str) -> Vec<String> {
+        let me = self.user.as_ref().map(|u| u.user_id.as_str());
+        let mut out: Vec<String> = Vec::new();
+        for u in self.members(chat_id) {
+            if Some(u.user_id.as_str()) == me || out.contains(&u.user_id) {
+                continue;
+            }
+            let hit = [&u.username, &u.name]
+                .iter()
+                .filter(|n| !n.is_empty())
+                .any(|n| text.contains(&format!("@{n}")));
+            if hit {
+                out.push(u.user_id.clone());
+            }
+        }
+        out
+    }
+
+    fn send_request(api: &Api, item: &OutboxItem, mentions: &[String]) -> Result<Value, ApiError> {
         api.send_text(
             &item.chat_id,
             item.content.as_deref().unwrap_or(""),
             item.reply_to.as_deref(),
+            mentions,
             &item.client_temp_id,
         )
     }
 
-    fn dispatch_text(&mut self, item: OutboxItem, created_at: String, cx: &mut Context<Self>) {
+    fn dispatch_text(
+        &mut self,
+        item: OutboxItem,
+        created_at: String,
+        mentions: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if Self::preview() {
+            self.replace_message(&item.chat_id, &item.client_temp_id, |m| {
+                m.status = MessageStatus::Sent
+            });
+            return;
+        }
         let api = self.api.clone();
         cx.spawn(async move |this, cx| {
             let req = item.clone();
             let result = cx
-                .background_spawn(async move { Self::send_request(&api, &req) })
+                .background_spawn(async move { Self::send_request(&api, &req, &mentions) })
                 .await;
             this.update(cx, |this, cx| {
                 this.apply_send_result(&item, created_at, result, cx)
@@ -1335,7 +1940,8 @@ impl Store {
             let _ = db.outbox_insert(&item);
         }
         cx.notify();
-        self.dispatch_text(item, m.created_at, cx);
+        let mentions = self.mentions_in(chat_id, item.content.as_deref().unwrap_or(""));
+        self.dispatch_text(item, m.created_at, mentions, cx);
     }
 
     /// Retries queued and failed sends after (re)connecting.
@@ -1373,7 +1979,7 @@ impl Store {
                 let req = item.clone();
                 let api = api.clone();
                 let result = cx
-                    .background_spawn(async move { Self::send_request(&api, &req) })
+                    .background_spawn(async move { Self::send_request(&api, &req, &[]) })
                     .await;
                 let limited = matches!(
                     &result,
@@ -1583,79 +2189,56 @@ impl Store {
                 }
                 cx.notify();
             }
-            ChatEvent::Frame { kind, data } => self.on_frame(&kind, &data, cx),
+            ChatEvent::Frame {
+                kind,
+                data,
+                event_id,
+            } => {
+                if let Some(id) = event_id {
+                    if !self.seen_set.insert(id.clone()) {
+                        return;
+                    }
+                    self.seen_events.push_back(id);
+                    if self.seen_events.len() > SEEN_EVENTS
+                        && let Some(old) = self.seen_events.pop_front()
+                    {
+                        self.seen_set.remove(&old);
+                    }
+                }
+                self.on_frame(&kind, &data, cx)
+            }
         }
     }
 
+    /// Handles v1 (`new_message`, `typing`, ...) and v2 (`chat.message.created`,
+    /// `chat.typing.updated`, ...) names for the same events.
     fn on_frame(&mut self, kind: &str, data: &Value, cx: &mut Context<Self>) {
         let chat_id = data
             .get("chat_id")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let str_of = |k: &str| crate::models::s(data, k);
+        let me = self.user.as_ref().map(|u| u.user_id.clone());
         match kind {
-            "new_message" => {
-                let msg = Message::from_value(data);
-                if msg.chat_id.is_empty() {
-                    return;
+            "new_message"
+            | "chat.message.created"
+            | "message"
+            | "text"
+            | "image"
+            | "file"
+            | "video"
+            | "location" => self.on_new_message(data, cx),
+            "typing" | "chat.typing.updated" | "chat_status" => {
+                let who = str_of("user_id")
+                    .or_else(|| str_of("sender_id"))
+                    .or_else(|| str_of("actor_id"));
+                if who.is_some() && who == me {
+                    return; // my other device
                 }
-                // A jump in sequence_id means messages were missed: fetch the gap.
-                if let (Some(seq), Some(last)) = (
-                    msg.sequence_id,
-                    self.db()
-                        .and_then(|db| db.max_sequence(&msg.chat_id).ok().flatten()),
-                ) && seq > last + 1
-                {
-                    self.repair(&msg.chat_id, last + 1, seq - 1, cx);
-                }
-                if let Some(db) = self.db() {
-                    let _ = db.upsert_message(&msg);
-                }
-                let own = self.is_self(&msg);
-                let open = self.selected_chat.as_deref() == Some(&msg.chat_id);
-                self.touch_chat(&msg.chat_id, &msg.message_id, msg.text(), &msg.created_at);
-                self.set_typing(&msg.chat_id, false, cx);
-                let added = self.push_message(msg.clone());
-                if open {
-                    if added {
-                        cx.emit(StoreEvent::MessagesAppended);
-                    }
-                    self.mark_read(&msg.chat_id, cx);
-                } else if !own {
-                    let unread = self
-                        .chats
-                        .get(&msg.chat_id)
-                        .map(|c| c.unread_count + 1)
-                        .unwrap_or(1);
-                    if let Some(c) = self.chats.get_mut(&msg.chat_id) {
-                        c.unread_count = unread;
-                    }
-                    if let Some(db) = self.db() {
-                        let _ = db.set_unread(&msg.chat_id, unread);
-                    }
-                    if !self.chats.contains_key(&msg.chat_id) {
-                        self.load_chats(true, cx);
-                    }
-                    let muted = self.chats.get(&msg.chat_id).is_some_and(|c| c.is_muted);
-                    if self.settings.notifications_enabled && !muted {
-                        let title = self
-                            .chats
-                            .get(&msg.chat_id)
-                            .map(|c| c.display_name().to_string())
-                            .unwrap_or_else(|| "ข้อความใหม่".into());
-                        let body = if self.settings.show_preview {
-                            msg.content.clone().unwrap_or_else(|| "ส่งไฟล์".into())
-                        } else {
-                            "ข้อความใหม่".into()
-                        };
-                        cx.emit(StoreEvent::Notify { title, body });
-                    }
-                }
-                cx.notify();
-            }
-            "typing" => {
                 let on = data
                     .get("is_typing")
+                    .or_else(|| data.get("active"))
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
                 if !chat_id.is_empty() {
@@ -1667,23 +2250,250 @@ impl Store {
                     self.set_typing(&chat_id, false, cx);
                 }
             }
-            "read_receipt" => {
-                if let Some(id) = data.get("message_id").and_then(Value::as_str) {
-                    if let Some(db) = self.db() {
-                        let _ = db.mark_message_read(id);
-                        let _ = db.update_message_status(id, MessageStatus::Read);
-                    }
-                    for list in self.messages.values_mut() {
-                        if let Some(m) = list.iter_mut().find(|m| m.message_id == id) {
+            "read_receipt" | "chat.message.read" => {
+                let reader = str_of("user_id").or_else(|| str_of("sender_id"));
+                if let Some(id) = str_of("message_id") {
+                    let chat = if chat_id.is_empty() {
+                        self.chat_of_message(&id).unwrap_or_default()
+                    } else {
+                        chat_id.clone()
+                    };
+                    let at = crate::models::now_iso();
+                    let reader = reader.filter(|r| Some(r) != me.as_ref());
+                    self.update_message(&chat, &id, |m| match &reader {
+                        Some(r) => {
+                            m.add_reader(r, &at);
+                        }
+                        None => {
                             m.is_read = true;
                             m.status = MessageStatus::Read;
                         }
-                    }
+                    });
                     cx.notify();
                 }
             }
+            "messages_read_all" | "chat.messages.read_all" => {
+                let Some(reader) = str_of("sender_id").or_else(|| str_of("user_id")) else {
+                    return;
+                };
+                if Some(&reader) == me.as_ref() || chat_id.is_empty() {
+                    return; // I read it on another device
+                }
+                let at = str_of("created_at").unwrap_or_else(crate::models::now_iso);
+                let mine: Vec<String> = self
+                    .messages(&chat_id)
+                    .iter()
+                    .filter(|m| self.is_self(m))
+                    .map(|m| m.message_id.clone())
+                    .collect();
+                for id in mine {
+                    self.update_message(&chat_id, &id, |m| {
+                        m.add_reader(&reader, &at);
+                    });
+                }
+                cx.notify();
+            }
+            "chat:message_edited" | "chat.message.edited" | "message_edited" => {
+                let (Some(id), Some(content)) = (
+                    str_of("message_id"),
+                    str_of("new_content").or_else(|| str_of("content")),
+                ) else {
+                    return;
+                };
+                let chat = self.chat_or_lookup(&chat_id, &id);
+                self.update_message(&chat, &id, |m| m.apply_edit(&content));
+                self.refresh_preview(&chat, &id);
+                cx.notify();
+            }
+            "chat:message_unsend" | "chat.message.unsent" | "message_unsent" => {
+                let Some(id) = str_of("message_id") else {
+                    return;
+                };
+                let chat = self.chat_or_lookup(&chat_id, &id);
+                self.update_message(&chat, &id, Message::mark_unsent);
+                self.refresh_preview(&chat, &id);
+                cx.notify();
+            }
+            "chat:message_reaction" | "chat.message.reaction" => {
+                let (Some(id), Some(list)) = (
+                    str_of("message_id"),
+                    data.get("reactions").filter(|r| r.is_array()).cloned(),
+                ) else {
+                    return;
+                };
+                let chat = self.chat_or_lookup(&chat_id, &id);
+                self.update_message(&chat, &id, |m| m.set_reactions(list.clone()));
+                cx.notify();
+            }
+            "chat:message_pinned" | "chat.message.pinned" => {
+                if chat_id.is_empty() {
+                    return;
+                }
+                let pin = data
+                    .get("pinned_message")
+                    .and_then(|p| pinned_from(p, &chat_id));
+                self.pinned.insert(chat_id, pin);
+                cx.notify();
+            }
+            "chat:message_unpinned" | "chat.message.unpinned" => {
+                if !chat_id.is_empty() {
+                    self.pinned.insert(chat_id, None);
+                    cx.notify();
+                }
+            }
+            "chat_pin_update" => {
+                if let Some(p) = data.get("is_pinned").and_then(Value::as_bool) {
+                    self.set_chat_pinned(&chat_id, p);
+                    cx.notify();
+                }
+            }
+            "user.online_status.updated" | "online_status" => {
+                if let Some(id) = str_of("user_id") {
+                    let on = data
+                        .get("is_online")
+                        .or_else(|| data.get("online"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    self.online.insert(id, on);
+                    cx.notify();
+                }
+            }
+            // Unknown types that carry a whole message are treated as one, like the app.
+            _ if data.get("message_id").is_some()
+                && !chat_id.is_empty()
+                && data.get("content").is_some() =>
+            {
+                self.on_new_message(data, cx)
+            }
             _ => {}
         }
+    }
+
+    fn chat_of_message(&self, message_id: &str) -> Option<String> {
+        self.messages
+            .iter()
+            .find(|(_, l)| l.iter().any(|m| m.message_id == message_id))
+            .map(|(c, _)| c.clone())
+            .or_else(|| Some(self.db()?.message(message_id).ok()??.chat_id))
+    }
+
+    fn chat_or_lookup(&self, chat_id: &str, message_id: &str) -> String {
+        if chat_id.is_empty() {
+            self.chat_of_message(message_id).unwrap_or_default()
+        } else {
+            chat_id.to_string()
+        }
+    }
+
+    /// Keeps the chat-list preview in step when its last message is edited or unsent.
+    fn refresh_preview(&mut self, chat_id: &str, message_id: &str) {
+        let is_last = self
+            .chats
+            .get(chat_id)
+            .is_some_and(|c| c.last_message_id.as_deref() == Some(message_id));
+        if !is_last {
+            return;
+        }
+        let Some(m) = self.find_message(chat_id, message_id) else {
+            return;
+        };
+        let preview = if m.unsent() {
+            "ยกเลิกข้อความแล้ว".to_string()
+        } else {
+            m.text().to_string()
+        };
+        let at = self
+            .chats
+            .get(chat_id)
+            .and_then(|c| c.last_message_at.clone())
+            .unwrap_or_else(|| m.created_at.clone());
+        self.touch_chat(chat_id, message_id, &preview, &at);
+    }
+
+    fn on_new_message(&mut self, data: &Value, cx: &mut Context<Self>) {
+        let msg = Message::from_value(data);
+        if msg.chat_id.is_empty() {
+            return;
+        }
+        let own = self.is_self(&msg);
+        // Tell the server this device has it, so it leaves the offline queue.
+        if !own && let Some(socket) = &self.socket {
+            socket.send(
+                serde_json::json!({
+                    "type": "message_delivered_ack",
+                    "data": {
+                        "chat_id": msg.chat_id,
+                        "message_id": msg.message_id,
+                        "sequence_id": msg.sequence_id.unwrap_or(0),
+                        "device_id": device_id(),
+                    }
+                })
+                .to_string(),
+            );
+        }
+        // A jump in sequence_id means messages were missed: fetch the gap.
+        if let (Some(seq), Some(last)) = (
+            msg.sequence_id,
+            self.db()
+                .and_then(|db| db.max_sequence(&msg.chat_id).ok().flatten()),
+        ) && seq > last + 1
+        {
+            self.repair(&msg.chat_id, last + 1, seq - 1, cx);
+        }
+        if let Some(db) = self.db() {
+            let _ = db.upsert_message(&msg);
+        }
+        let open = self.selected_chat.as_deref() == Some(&msg.chat_id);
+        let preview = if msg.forwarded() && msg.text().is_empty() {
+            "ส่งต่อข้อความ".to_string()
+        } else {
+            msg.text().to_string()
+        };
+        self.touch_chat(&msg.chat_id, &msg.message_id, &preview, &msg.created_at);
+        self.set_typing(&msg.chat_id, false, cx);
+        let added = self.push_message(msg.clone());
+        if open {
+            if added {
+                cx.emit(StoreEvent::MessagesAppended);
+            }
+            self.mark_read(&msg.chat_id, cx);
+        } else if !own && added {
+            let unread = self
+                .chats
+                .get(&msg.chat_id)
+                .map(|c| c.unread_count + 1)
+                .unwrap_or(1);
+            if let Some(c) = self.chats.get_mut(&msg.chat_id) {
+                c.unread_count = unread;
+            }
+            if let Some(db) = self.db() {
+                let _ = db.set_unread(&msg.chat_id, unread);
+            }
+            if !self.chats.contains_key(&msg.chat_id) {
+                self.load_chats(true, cx);
+            }
+            let muted = self.chats.get(&msg.chat_id).is_some_and(|c| c.is_muted);
+            let mentioned = self.user.as_ref().is_some_and(|u| {
+                msg.raw()
+                    .get("mentions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|l| l.iter().any(|x| x.as_str() == Some(&u.user_id)))
+            });
+            if self.settings.notifications_enabled && (!muted || mentioned) {
+                let title = self
+                    .chats
+                    .get(&msg.chat_id)
+                    .map(|c| c.display_name().to_string())
+                    .unwrap_or_else(|| "ข้อความใหม่".into());
+                let body = if self.settings.show_preview {
+                    msg.content.clone().unwrap_or_else(|| "ส่งไฟล์".into())
+                } else {
+                    "ข้อความใหม่".into()
+                };
+                cx.emit(StoreEvent::Notify { title, body });
+            }
+        }
+        cx.notify();
     }
 
     // ---- images ---------------------------------------------------------
@@ -1733,5 +2543,71 @@ fn sniff(b: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Svg)
     } else {
         None
+    }
+}
+
+/// `pinned_message` from the chat details or `chat:message_pinned`:
+/// `{ message, pinned_by, pinned_at }`, or a bare message.
+fn pinned_from(v: &Value, chat_id: &str) -> Option<Message> {
+    let raw = v.get("message").filter(|m| m.is_object()).unwrap_or(v);
+    crate::models::s(raw, "message_id")?;
+    let mut m = Message::from_value(raw);
+    if m.chat_id.is_empty() {
+        m.chat_id = chat_id.to_string();
+    }
+    Some(m)
+}
+
+/// The mobile app's rule: one reaction per person; the same emoji again removes it.
+fn toggle_reaction(raw: &Value, me: &str, emoji: &str) -> Value {
+    let mut list: Vec<Value> = raw
+        .get("reactions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let had = list.iter().any(|r| {
+        r.get("user_id").and_then(Value::as_str) == Some(me)
+            && r.get("emoji").and_then(Value::as_str) == Some(emoji)
+    });
+    list.retain(|r| r.get("user_id").and_then(Value::as_str) != Some(me));
+    if !had {
+        list.push(serde_json::json!({ "user_id": me, "emoji": emoji }));
+    }
+    Value::Array(list)
+}
+
+/// This install's id, read once (it is a file in the app data dir).
+fn device_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(crate::persist::device_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pinned_from, toggle_reaction};
+    use serde_json::json;
+
+    #[test]
+    fn reaction_toggles_and_replaces() {
+        let raw = json!({"reactions": [{"user_id": "a", "emoji": "👍"}, {"user_id": "me", "emoji": "❤️"}]});
+        let swapped = toggle_reaction(&raw, "me", "👍");
+        assert_eq!(swapped.as_array().unwrap().len(), 2);
+        assert!(
+            swapped
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["emoji"] == "👍")
+        );
+        let removed = toggle_reaction(&json!({"reactions": swapped}), "me", "👍");
+        assert_eq!(removed, json!([{"user_id": "a", "emoji": "👍"}]));
+    }
+
+    #[test]
+    fn pinned_message_in_both_shapes() {
+        let wrapped = json!({"message": {"message_id": "m1", "content": "x"}, "pinned_by": "u"});
+        assert_eq!(pinned_from(&wrapped, "c").unwrap().message_id, "m1");
+        assert_eq!(pinned_from(&wrapped, "c").unwrap().chat_id, "c");
+        assert!(pinned_from(&json!({}), "c").is_none());
     }
 }

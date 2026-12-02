@@ -23,6 +23,7 @@ qrcode = { version = "0.14", default-features = false }
 dirs = "5"
 dotenvy = "0.15"
 futures = "0.3"
+flate2 = "1"
 urlencoding = "2"
 log = "0.4"
 env_logger = "0.11"

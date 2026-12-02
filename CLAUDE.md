@@ -94,7 +94,10 @@ assets/
 Created in `db::MIGRATIONS` (idempotent `CREATE ... IF NOT EXISTS`): `app_meta`, `users`, `chats`, `chat_participants`, `messages`, `message_read_states`, `pending_outbox`, `typing_states`, `bot_generating_states`. Add a table by appending to `MIGRATIONS` and adding query methods on `Db`, with a test.
 
 ### WebSocket
-`/v1/ws/chat?token=...`, frames `{ type, data }`: `new_message`, `typing`, `stop_typing`, `read_receipt`. Reconnect delays 1/2/5/10/30 s.
+`/v1/ws/chat?token=...&protocol=v2`. v2 frames are `{ v: 2, event_id, type, chat_id, sequence_id, occurred_at, data }`; `realtime::parse_chat_frame` merges the envelope's `chat_id`/`sequence_id` into `data`, and `Store` drops repeated `event_id`s. v1 `{ type, data }` frames are still read. Frames over 512 bytes arrive as binary gzip (optional `0xef` prefix), decoded by `realtime::decode_binary`. `Store::on_frame` handles both names of each event: new message, typing, read / read-all, edited, unsent, reaction, message pinned/unpinned, `chat_pin_update`, online status. Each received message is acknowledged with a `message_delivered_ack` text frame through `SocketHandle::send`. Typing is still sent over HTTP (`POST /v1/chats/typing`). Reconnect delays 1/2/5/10/30 s.
+
+### Message actions (server)
+Edit (`PUT .../messages/{id}`), unsend (`DELETE .../unsend`), reactions (`POST .../reactions`, one per person), pin message (`POST .../pin`, `DELETE .../pinned-message`), forward (`forward_from_chat_id` + `forward_from_message_id` on the send form), @mentions (`mentions` form field, from `Store::mentions_in`). Chat pin (max 5), delete chat and mute go to the server too. Reactions, `read_by`, `forwarded_from` and `is_deleted` live in the message's `raw_json` (`Message::patch_raw`). Actions are optimistic and roll back with a toast on failure (`Store::remote`). Opening a chat loads `GET /v1/chats/{id}` for members, mute and the pinned message; presence comes from `GET /v1/chats/online-status` every 60 s.
 
 ### Images
 Remote avatars and image messages are fetched by `Store::image(url, cx)` (bytes via `Api::fetch_bytes`, cached as `Arc<Image>`); it returns `None` until loaded.
@@ -124,6 +127,8 @@ Remote avatars and image messages are fetched by `Store::image(url, cx)` (bytes 
 - Composer is single-line (Enter sends).
 - OS notifications need an `.app` bundle; not set up yet.
 - No sync conflict resolution (last write wins), no encryption at rest, no message search.
-- Local-only (this device, no sync): chat mute, pinned message, wallpaper, media/files/links panel, chat export. The API has endpoints to sync mute and media later.
-- Hidden until the API is wired: friends, add friend, open chats, forward, invite, poll, album, report, block.
+- Local-only (this device, no sync): wallpaper, media/files/links panel, chat export, "delete for me".
+- Not built yet: groups (create, info, members, roles, invite links), server media gallery, multi-select, jump to date, video/GIF/link cards, bot generating state, streaks.
+- Edits, unsends and reactions made while the app was closed only show once the message is fetched again (opening a chat reads SQLite first).
+- @mentions sent from the outbox retry go without the `mentions` field.
 - Outbox auto-resend covers messages under 24 h with fewer than 5 attempts, one at a time, stopping on 429; older ones wait for a manual retry.

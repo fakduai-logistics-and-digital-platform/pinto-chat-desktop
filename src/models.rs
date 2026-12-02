@@ -416,10 +416,121 @@ impl Message {
 
     /// Unsent by its sender (`is_deleted` from the server): content is cleared.
     pub fn unsent(&self) -> bool {
+        b(&self.raw(), "is_deleted")
+    }
+
+    /// The server JSON this row came from, or `{}` for local rows.
+    pub fn raw(&self) -> Value {
         self.raw_json
             .as_deref()
             .and_then(|r| serde_json::from_str::<Value>(r).ok())
-            .is_some_and(|v| b(&v, "is_deleted"))
+            .filter(Value::is_object)
+            .unwrap_or_else(|| Value::Object(Default::default()))
+    }
+
+    /// Changes fields in `raw_json`, which carries what has no column of its own
+    /// (reactions, `read_by`, `forwarded_from`, `is_deleted`).
+    pub fn patch_raw(&mut self, f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+        let mut v = self.raw();
+        if let Some(obj) = v.as_object_mut() {
+            f(obj);
+        }
+        self.raw_json = Some(v.to_string());
+        self.updated_at = now_iso();
+    }
+
+    /// Unsend from the server: content goes, the bubble says it was unsent.
+    pub fn mark_unsent(&mut self) {
+        self.content = None;
+        self.media_url = None;
+        self.patch_raw(|o| {
+            o.insert("is_deleted".into(), Value::Bool(true));
+            o.insert("content".into(), Value::String(String::new()));
+        });
+    }
+
+    pub fn apply_edit(&mut self, content: &str) {
+        self.content = Some(content.to_string());
+        self.is_edited = true;
+        self.patch_raw(|o| {
+            o.insert("content".into(), Value::String(content.to_string()));
+            o.insert("is_edited".into(), Value::Bool(true));
+        });
+    }
+
+    /// Reactions grouped by emoji in first-seen order: `(emoji, user ids)`.
+    pub fn reactions(&self) -> Vec<(String, Vec<String>)> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let raw = self.raw();
+        for r in raw
+            .get("reactions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(emoji), Some(user)) = (s(r, "emoji"), s(r, "user_id")) else {
+                continue;
+            };
+            match out.iter_mut().find(|(e, _)| *e == emoji) {
+                Some((_, users)) => users.push(user),
+                None => out.push((emoji, vec![user])),
+            }
+        }
+        out
+    }
+
+    pub fn set_reactions(&mut self, reactions: Value) {
+        self.patch_raw(|o| {
+            o.insert("reactions".into(), reactions);
+        });
+    }
+
+    /// Readers other than the sender, from `read_by`.
+    pub fn read_by_others(&self) -> Vec<String> {
+        let raw = self.raw();
+        let mut out: Vec<String> = Vec::new();
+        for r in raw
+            .get("read_by")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(u) = s(r, "user_id")
+                && Some(&u) != self.sender_id.as_ref()
+                && !out.contains(&u)
+            {
+                out.push(u);
+            }
+        }
+        out
+    }
+
+    /// Adds `user_id` to `read_by`; false when already there.
+    pub fn add_reader(&mut self, user_id: &str, at: &str) -> bool {
+        if self.read_by_others().iter().any(|u| u == user_id) {
+            return false;
+        }
+        self.patch_raw(|o| {
+            let list = o
+                .entry("read_by")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if !list.is_array() {
+                *list = Value::Array(Vec::new());
+            }
+            if let Some(a) = list.as_array_mut() {
+                a.push(serde_json::json!({ "user_id": user_id, "read_at": at }));
+            }
+        });
+        self.is_read = true;
+        self.status = MessageStatus::Read;
+        true
+    }
+
+    /// Forwarded from another chat (`forwarded_from` is set).
+    pub fn forwarded(&self) -> bool {
+        self.raw()
+            .get("forwarded_from")
+            .is_some_and(|f| f.is_object() && !f.as_object().is_some_and(|o| o.is_empty()))
     }
 
     pub fn text(&self) -> &str {
@@ -445,4 +556,38 @@ pub struct ReplyTarget {
     pub message_id: String,
     pub sender_name: String,
     pub content: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn readers_exclude_the_sender_and_dedupe() {
+        let mut m = Message::from_value(&json!({
+            "message_id": "m", "chat_id": "c", "sender_id": "me",
+            "read_by": [{"user_id": "me"}, {"user_id": "a"}]
+        }));
+        assert_eq!(m.read_by_others(), vec!["a"]);
+        assert!(!m.add_reader("a", "t"));
+        assert!(m.add_reader("b", "t"));
+        assert_eq!(m.read_by_others().len(), 2);
+        assert_eq!(m.status, MessageStatus::Read);
+    }
+
+    #[test]
+    fn edit_unsend_and_reactions_live_in_raw() {
+        let mut m = Message::temp("c", "me", "hi", MessageType::Text, None);
+        m.apply_edit("hello");
+        assert!(m.is_edited && m.text() == "hello");
+        m.set_reactions(json!([{"user_id": "a", "emoji": "👍"}, {"user_id": "b", "emoji": "👍"}]));
+        assert_eq!(
+            m.reactions(),
+            vec![("👍".to_string(), vec!["a".into(), "b".into()])]
+        );
+        assert!(!m.forwarded());
+        m.mark_unsent();
+        assert!(m.unsent() && m.text().is_empty());
+    }
 }

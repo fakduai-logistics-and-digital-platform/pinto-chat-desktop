@@ -24,6 +24,8 @@ use crate::{
 pub struct ApiError {
     pub status: Option<u16>,
     pub message: String,
+    /// Machine-readable `error_code` (for example `PIN_LIMIT`) when the server sends one.
+    pub code: Option<String>,
 }
 
 impl std::fmt::Display for ApiError {
@@ -38,6 +40,7 @@ fn network(e: impl std::fmt::Display) -> ApiError {
     ApiError {
         status: None,
         message: format!("เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ ({e})"),
+        code: None,
     }
 }
 
@@ -45,6 +48,7 @@ fn invalid(message: &str) -> ApiError {
     ApiError {
         status: None,
         message: message.into(),
+        code: None,
     }
 }
 
@@ -225,6 +229,12 @@ impl Api {
         let status = resp.status().as_u16();
         let text = resp.body_mut().read_to_string().unwrap_or_default();
         let payload: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let code = payload
+            .get("error_code")
+            .or_else(|| payload.get("code"))
+            .or_else(|| payload.get("error").and_then(|e| e.get("code")))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let err_text = || {
             payload
                 .get("error")
@@ -244,12 +254,14 @@ impl Api {
             return Err(ApiError {
                 status: Some(status),
                 message: err_text().unwrap_or_else(|| format!("HTTP {status}")),
+                code,
             });
         }
         if payload.get("ok") == Some(&Value::Bool(false)) {
             return Err(ApiError {
                 status: Some(status),
                 message: err_text().unwrap_or_else(|| "เกิดข้อผิดพลาดจากเซิร์ฟเวอร์".into()),
+                code,
             });
         }
         Ok(match payload.get("data") {
@@ -432,10 +444,56 @@ impl Api {
         .map(|_| ())
     }
 
-    #[allow(dead_code)]
+    /// Removes the chat from my list (`DELETE /v1/chats/{id}`).
     pub fn delete_chat(&self, chat_id: &str) -> ApiResult<()> {
         self.request("DELETE", &format!("/v1/chats/{chat_id}"), Body::Empty)
             .map(|_| ())
+    }
+
+    /// Chat details: participants, `is_muted`, `pinned_message`.
+    pub fn chat_detail(&self, chat_id: &str) -> ApiResult<Value> {
+        let v = self.request("GET", &format!("/v1/chats/{chat_id}"), Body::Empty)?;
+        Ok(v.get("chat").cloned().unwrap_or(v))
+    }
+
+    /// Pins or unpins a chat for me; the server allows at most five.
+    pub fn pin_chat(&self, chat_id: &str, pinned: bool) -> ApiResult<()> {
+        let method = if pinned { "POST" } else { "DELETE" };
+        self.request(method, &format!("/v1/chats/{chat_id}/pin"), Body::Empty)
+            .map(|_| ())
+    }
+
+    pub fn set_muted(&self, chat_id: &str, muted: bool) -> ApiResult<()> {
+        self.request(
+            "PUT",
+            &format!("/v1/chats/{chat_id}/notifications"),
+            Body::Json(json!({ "is_muted": muted, "mute_duration_minutes": 0 })),
+        )
+        .map(|_| ())
+    }
+
+    /// Who of these people is online now (`GET /v1/chats/online-status`).
+    pub fn online_status(&self, user_ids: &[String]) -> ApiResult<Vec<(String, bool)>> {
+        if user_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let qs: Vec<String> = user_ids
+            .iter()
+            .map(|id| format!("user_ids={}", urlencoding::encode(id)))
+            .collect();
+        let v = self.request(
+            "GET",
+            &format!("/v1/chats/online-status?{}", qs.join("&")),
+            Body::Empty,
+        )?;
+        Ok(v.get("online_status")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.as_bool().unwrap_or(false)))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     // ---- messages -------------------------------------------------------
@@ -462,20 +520,84 @@ impl Api {
     }
 
     /// `multipart/form-data` with `client_message_id`, per the spec.
+    /// `mentions` are user ids, sent comma-joined.
     pub fn send_text(
         &self,
         chat_id: &str,
         content: &str,
         reply_to: Option<&str>,
+        mentions: &[String],
         client_message_id: &str,
     ) -> ApiResult<Value> {
+        let joined = mentions.join(",");
         let form = Form::new()
             .text("content", content)
             .text("message_type", "text")
             .opt("reply_to", reply_to)
+            .opt("mentions", (!joined.is_empty()).then_some(joined.as_str()))
             .text("client_message_id", client_message_id)
             .finish();
         self.request("POST", &format!("/v1/chats/{chat_id}/messages"), form)
+    }
+
+    /// Forwards a message into `to_chat`; the server copies its content and media.
+    pub fn forward(&self, to_chat: &str, from_chat: &str, message_id: &str) -> ApiResult<Value> {
+        let form = Form::new()
+            .text("content", "")
+            .text("message_type", "text")
+            .text("client_message_id", &crate::models::new_id())
+            .text("forward_from_chat_id", from_chat)
+            .text("forward_from_message_id", message_id)
+            .finish();
+        self.request("POST", &format!("/v1/chats/{to_chat}/messages"), form)
+    }
+
+    pub fn edit_message(&self, chat_id: &str, message_id: &str, content: &str) -> ApiResult<()> {
+        self.request(
+            "PUT",
+            &format!("/v1/chats/{chat_id}/messages/{message_id}"),
+            Body::Json(json!({ "content": content })),
+        )
+        .map(|_| ())
+    }
+
+    /// Unsends for everyone.
+    pub fn unsend_message(&self, chat_id: &str, message_id: &str) -> ApiResult<()> {
+        self.request(
+            "DELETE",
+            &format!("/v1/chats/{chat_id}/messages/{message_id}/unsend"),
+            Body::Empty,
+        )
+        .map(|_| ())
+    }
+
+    /// Toggles my reaction; returns the message's reactions when the server sends them.
+    pub fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> ApiResult<Option<Value>> {
+        let v = self.request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages/{message_id}/reactions"),
+            Body::Json(json!({ "emoji": emoji })),
+        )?;
+        Ok(v.get("reactions").filter(|r| r.is_array()).cloned())
+    }
+
+    /// One pinned message per chat, shared with everyone in it.
+    pub fn pin_message(&self, chat_id: &str, message_id: &str) -> ApiResult<()> {
+        self.request(
+            "POST",
+            &format!("/v1/chats/{chat_id}/messages/{message_id}/pin"),
+            Body::Empty,
+        )
+        .map(|_| ())
+    }
+
+    pub fn unpin_message(&self, chat_id: &str) -> ApiResult<()> {
+        self.request(
+            "DELETE",
+            &format!("/v1/chats/{chat_id}/pinned-message"),
+            Body::Empty,
+        )
+        .map(|_| ())
     }
 
     /// File or image upload in the `media` field.
@@ -523,6 +645,7 @@ impl Api {
             return Err(ApiError {
                 status: Some(resp.status().as_u16()),
                 message: "โหลดรูปไม่ได้".into(),
+                code: None,
             });
         }
         let mut out = Vec::new();

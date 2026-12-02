@@ -259,16 +259,6 @@ impl Db {
         Ok(())
     }
 
-    pub fn mark_message_read(&self, message_id: &str) -> Result<()> {
-        self.with(|c| {
-            c.execute(
-                "UPDATE messages SET is_read = 1, updated_at = ? WHERE message_id = ?",
-                params![now_iso(), message_id],
-            )
-        })?;
-        Ok(())
-    }
-
     pub fn mark_chat_read(&self, chat_id: &str) -> Result<()> {
         self.with(|c| {
             c.execute(
@@ -311,6 +301,8 @@ impl Db {
 
     // ---- app_meta (small local key/value) ------------------------------
 
+    // No caller since message pins moved to the server; kept for app_meta keys.
+    #[allow(dead_code)]
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
         self.with(|c| {
             c.query_row("SELECT value FROM app_meta WHERE key = ?", [key], |r| {
@@ -320,6 +312,7 @@ impl Db {
         })
     }
 
+    #[allow(dead_code)]
     pub fn meta_set(&self, key: &str, value: Option<&str>) -> Result<()> {
         self.with(|c| match value {
             Some(v) => c.execute(

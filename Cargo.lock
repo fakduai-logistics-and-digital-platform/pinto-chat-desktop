@@ -4844,6 +4844,7 @@ dependencies = [
  "dirs 5.0.1",
  "dotenvy",
  "env_logger",
+ "flate2",
  "futures",
  "gpui-kit",
  "log",

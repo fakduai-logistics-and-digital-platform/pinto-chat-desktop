@@ -5,9 +5,11 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Sizable,
-    button::Button,
+    Sizable, WindowExt,
+    button::{Button, ButtonVariant},
+    dialog::DialogButtonProps,
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, PopupMenuItem},
     scroll::ScrollableElement,
     skeleton::Skeleton,
 };
@@ -868,6 +870,12 @@ impl ShellView {
         };
         let id = chat.chat_id.clone();
         let hover = p.surface_muted;
+        let online = self.store.read(cx).chat_online(chat);
+        let size = if compact { 36. } else { 44. };
+        let (pinned, muted) = (chat.is_pinned, chat.is_muted);
+        let store = self.store.downgrade();
+        let menu_id = chat.chat_id.clone();
+        let menu_name = chat.display_name().to_string();
         div()
             .id(SharedString::from(format!("chat-{}", chat.chat_id)))
             .flex()
@@ -883,7 +891,25 @@ impl ShellView {
                 this.store
                     .update(cx, |s, cx| s.select_chat(Some(id.clone()), cx));
             }))
-            .child(avatar(image, if compact { 36. } else { 44. }, p))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(avatar(image, size, p))
+                    .when(online, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right(px(0.))
+                                .bottom(px(0.))
+                                .size(px(12.))
+                                .rounded_full()
+                                .bg(p.primary)
+                                .border_2()
+                                .border_color(p.surface),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex_1()
@@ -909,6 +935,9 @@ impl ShellView {
                             )
                             .when(chat.is_muted, |d| {
                                 d.child(icon(IconName::BellOff, 12., p.ink_subtitle))
+                            })
+                            .when(chat.is_pinned, |d| {
+                                d.child(icon(IconName::Pin, 12., p.ink_subtitle))
                             })
                             .child(
                                 div()
@@ -943,6 +972,72 @@ impl ShellView {
                             }),
                     ),
             )
+            .context_menu(move |menu, _, _| {
+                let (a, b, c) = (store.clone(), store.clone(), store.clone());
+                let (ia, ib, ic) = (menu_id.clone(), menu_id.clone(), menu_id.clone());
+                let name = menu_name.clone();
+                menu.item(
+                    PopupMenuItem::new(if pinned {
+                        "เลิกปักหมุดแชท"
+                    } else {
+                        "ปักหมุดแชท"
+                    })
+                    .icon(if pinned {
+                        IconName::PinOff
+                    } else {
+                        IconName::Pin
+                    })
+                    .on_click(move |_, _, cx| {
+                        a.update(cx, |s, cx| s.toggle_pin_chat(&ia, cx)).ok();
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(if muted {
+                        "เปิดเสียงแชท"
+                    } else {
+                        "ปิดเสียงแชท"
+                    })
+                    .icon(if muted {
+                        IconName::Bell
+                    } else {
+                        IconName::BellOff
+                    })
+                    .on_click(move |_, _, cx| {
+                        b.update(cx, |s, cx| s.toggle_mute(&ib, cx)).ok();
+                    }),
+                )
+                .separator()
+                .item(PopupMenuItem::new("ลบแชท").icon(IconName::Trash).on_click(
+                    move |_, window, cx| {
+                        let (store, id, name) = (c.clone(), ic.clone(), name.clone());
+                        window.open_dialog(cx, move |dialog, _, cx| {
+                            let pal = cx.palette();
+                            let (store, id) = (store.clone(), id.clone());
+                            dialog
+                                .title(format!("ลบแชท {name}"))
+                                .w(px(400.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .text_color(pal.ink_secondary)
+                                        .child("แชทจะหายจากรายการในทุกอุปกรณ์ของคุณ อีกฝ่ายยังเห็นแชทนี้อยู่"),
+                                )
+                                .button_props(
+                                    DialogButtonProps::default()
+                                        .ok_text("ลบแชท")
+                                        .ok_variant(ButtonVariant::Danger)
+                                        .cancel_text("ยกเลิก")
+                                        .show_cancel(true),
+                                )
+                                .footer(div())
+                                .on_ok(move |_, _, cx| {
+                                    store.update(cx, |s, cx| s.delete_chat(&id, cx)).ok();
+                                    true
+                                })
+                        });
+                    },
+                ))
+            })
     }
 
     fn render_list(&self, cx: &mut Context<Self>, p: &Palette) -> AnyElement {

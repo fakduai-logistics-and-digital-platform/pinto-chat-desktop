@@ -23,11 +23,20 @@ type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 /// Dropping the handle stops the thread at its next read timeout.
 pub struct SocketHandle {
     stop: Arc<AtomicBool>,
+    /// Text frames for the chat socket to write; `None` for receive-only sockets.
+    out: Option<std::sync::mpsc::Sender<String>>,
 }
 
 impl SocketHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Queues a JSON text frame. Dropped silently while disconnected.
+    pub fn send(&self, frame: String) {
+        if let Some(out) = &self.out {
+            let _ = out.send(frame);
+        }
     }
 }
 
@@ -58,9 +67,29 @@ enum Read {
     Closed,
 }
 
+/// Binary frames carry the same JSON: an optional `0xef` prefix byte, then
+/// either plain UTF-8 or gzip (the server gzips anything over 512 bytes).
+pub(crate) fn decode_binary(bytes: &[u8]) -> Option<String> {
+    use std::io::Read as _;
+    let bytes = bytes.strip_prefix(&[0xef]).unwrap_or(bytes);
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(bytes)
+            .read_to_string(&mut out)
+            .ok()?;
+        Some(out)
+    } else {
+        String::from_utf8(bytes.to_vec()).ok()
+    }
+}
+
 fn read(socket: &mut Socket) -> Read {
     match socket.read() {
         Ok(WsMessage::Text(t)) => Read::Text(t.to_string()),
+        Ok(WsMessage::Binary(b)) => match decode_binary(&b) {
+            Some(t) => Read::Text(t),
+            None => Read::Idle,
+        },
         Ok(WsMessage::Close(_)) => Read::Closed,
         Ok(_) => Read::Idle,
         Err(tungstenite::Error::Io(e))
@@ -101,11 +130,52 @@ pub enum ConnectionState {
 #[derive(Debug)]
 pub enum ChatEvent {
     State(ConnectionState),
-    /// `{ type, data }` frames from `/v1/ws/chat`.
+    /// A frame from `/v1/ws/chat`, v1 `{ type, data }` or v2 envelope.
     Frame {
         kind: String,
         data: Value,
+        /// v2 only; the same event can arrive twice and is dropped by id.
+        event_id: Option<String>,
     },
+}
+
+/// Reads a chat frame in either protocol. v2 wraps the payload as
+/// `{ v: 2, event_id, type, chat_id, sequence_id, occurred_at, data }`; the
+/// envelope's `chat_id` and `sequence_id` are merged into `data` when it lacks them.
+pub(crate) fn parse_chat_frame(v: &Value) -> Option<ChatEvent> {
+    let kind = v.get("type")?.as_str()?.to_string();
+    let mut data = v.get("data").cloned().unwrap_or(Value::Null);
+    let event_id = v
+        .get("event_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if v.get("v").and_then(Value::as_i64) == Some(2)
+        && let Some(obj) = data.as_object_mut()
+    {
+        for key in ["chat_id", "sequence_id"] {
+            let missing = match obj.get(key) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.is_empty(),
+                Some(Value::Number(n)) => n.as_i64() == Some(0),
+                _ => false,
+            };
+            if missing
+                && let Some(val) = v.get(key).filter(|x| match x {
+                    Value::String(s) => !s.is_empty(),
+                    Value::Number(n) => n.as_i64() != Some(0),
+                    _ => false,
+                })
+            {
+                obj.insert(key.into(), val.clone());
+            }
+        }
+    }
+    Some(ChatEvent::Frame {
+        kind,
+        data,
+        event_id,
+    })
 }
 
 /// `url` is called before every (re)connect so a refreshed token is picked up;
@@ -114,18 +184,26 @@ pub fn spawn_chat_socket(
     url: impl Fn() -> Option<String> + Send + 'static,
 ) -> (SocketHandle, UnboundedReceiver<ChatEvent>) {
     let (tx, rx) = unbounded();
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     thread::Builder::new()
         .name("pinto-chat-ws".into())
-        .spawn(move || chat_loop(url, tx, flag))
+        .spawn(move || chat_loop(url, tx, out_rx, flag))
         .expect("spawn chat socket thread");
-    (SocketHandle { stop }, rx)
+    (
+        SocketHandle {
+            stop,
+            out: Some(out_tx),
+        },
+        rx,
+    )
 }
 
 fn chat_loop(
     url: impl Fn() -> Option<String>,
     tx: UnboundedSender<ChatEvent>,
+    out: std::sync::mpsc::Receiver<String>,
     stop: Arc<AtomicBool>,
 ) {
     let mut attempt = 0usize;
@@ -135,24 +213,29 @@ fn chat_loop(
         match connect(&url) {
             Ok(mut socket) => {
                 attempt = 0;
+                // Frames queued while disconnected are stale (acks for old rows).
+                while out.try_recv().is_ok() {}
                 let _ = tx.unbounded_send(ChatEvent::State(ConnectionState::Connected));
                 loop {
                     if stop.load(Ordering::SeqCst) {
                         let _ = socket.close(None);
                         return;
                     }
+                    while let Ok(frame) = out.try_recv() {
+                        if let Err(e) = socket.send(WsMessage::text(frame)) {
+                            log::warn!("chat ws write failed: {e}");
+                            break;
+                        }
+                    }
                     match read(&mut socket) {
                         Read::Text(t) => {
-                            if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                                let kind = v
-                                    .get("type")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string();
-                                let data = v.get("data").cloned().unwrap_or(Value::Null);
-                                if tx.unbounded_send(ChatEvent::Frame { kind, data }).is_err() {
-                                    return;
-                                }
+                            if let Some(event) = serde_json::from_str::<Value>(&t)
+                                .ok()
+                                .as_ref()
+                                .and_then(parse_chat_frame)
+                                && tx.unbounded_send(event).is_err()
+                            {
+                                return;
                             }
                         }
                         Read::Idle => {}
@@ -200,7 +283,7 @@ pub fn spawn_qr_socket(url: String) -> (SocketHandle, UnboundedReceiver<QrEvent>
         .name("pinto-qr-ws".into())
         .spawn(move || qr_loop(url, tx, flag))
         .expect("spawn qr socket thread");
-    (SocketHandle { stop }, rx)
+    (SocketHandle { stop, out: None }, rx)
 }
 
 fn qr_loop(url: String, tx: UnboundedSender<QrEvent>, stop: Arc<AtomicBool>) {
@@ -297,6 +380,46 @@ mod tests {
         assert!(
             matches!(b, Some(QrEvent::SessionReady { ref session_id, expires_in: 60 }) if session_id == "s2")
         );
+    }
+
+    #[test]
+    fn v2_envelope_fills_chat_and_sequence() {
+        let e = parse_chat_frame(&json!({
+            "v": 2, "event_id": "e1", "type": "chat.message.created",
+            "chat_id": "c1", "sequence_id": 7,
+            "data": {"message_id": "m1", "content": "hi"}
+        }));
+        let Some(ChatEvent::Frame {
+            kind,
+            data,
+            event_id,
+        }) = e
+        else {
+            panic!()
+        };
+        assert_eq!(kind, "chat.message.created");
+        assert_eq!(event_id.as_deref(), Some("e1"));
+        assert_eq!(data["chat_id"], "c1");
+        assert_eq!(data["sequence_id"], 7);
+    }
+
+    #[test]
+    fn v1_frame_passes_through() {
+        let e = parse_chat_frame(&json!({"type": "typing", "data": {"chat_id": "c"}}));
+        assert!(
+            matches!(e, Some(ChatEvent::Frame { ref kind, event_id: None, .. }) if kind == "typing")
+        );
+    }
+
+    #[test]
+    fn decodes_prefixed_gzip_frames() {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(br#"{"type":"x"}"#).unwrap();
+        let mut bytes = vec![0xef];
+        bytes.extend(enc.finish().unwrap());
+        assert_eq!(decode_binary(&bytes).as_deref(), Some(r#"{"type":"x"}"#));
+        assert_eq!(decode_binary(b"{}").as_deref(), Some("{}"));
     }
 
     #[test]
