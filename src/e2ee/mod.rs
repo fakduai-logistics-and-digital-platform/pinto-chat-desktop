@@ -447,7 +447,7 @@ pub fn seal(api: &Api, chat_id: &str, text: &str) -> Result<Option<String>, Erro
     let (e2ee, members) = match known {
         Some(r) => r,
         None => {
-            let detail = api.chat_detail(chat_id)?;
+            let detail = api.chat_detail_raw(chat_id)?;
             remember_room(chat_id, &detail);
             room_of(&detail, me.as_deref().unwrap_or_default())
         }
