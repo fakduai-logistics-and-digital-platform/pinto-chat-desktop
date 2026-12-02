@@ -361,6 +361,7 @@ impl Store {
         self.connect_socket(cx);
         self.flush_outbox(cx);
         self.start_presence(cx);
+        self.start_e2ee(cx);
         cx.emit(StoreEvent::SignedIn);
         cx.notify();
     }
@@ -615,6 +616,7 @@ impl Store {
 
     fn clear_session(&mut self, cx: &mut Context<Self>) {
         StoredSession::clear();
+        crate::e2ee::close();
         self.api.set_tokens(None, None);
         self.socket = None;
         self.connection = ConnectionState::Disconnected;
@@ -1025,6 +1027,7 @@ impl Store {
     }
 
     fn apply_detail(&mut self, chat_id: &str, v: &Value) {
+        crate::e2ee::remember_room(chat_id, v);
         let members: Vec<UserProfile> = v
             .get("participants")
             .and_then(Value::as_array)
@@ -1296,6 +1299,7 @@ impl Store {
             && m.message_type == MessageType::Text
             && !m.unsent()
             && !m.encrypted()
+            && !m.e2ee()
             && matches!(
                 m.status,
                 MessageStatus::Sent | MessageStatus::Delivered | MessageStatus::Read
@@ -1743,6 +1747,99 @@ impl Store {
         self.members(&m.chat_id).iter().find(|u| u.user_id == id)
     }
 
+    // ---- end-to-end encryption (crate::e2ee) -----------------------------
+
+    /// Registers this install as an E2EE device of the user and reads its inbox, then opens
+    /// whatever was waiting for those keys.
+    fn start_e2ee(&mut self, cx: &mut Context<Self>) {
+        let Some(user_id) = self.user.as_ref().map(|u| u.user_id.clone()) else {
+            return;
+        };
+        if Self::preview() {
+            return;
+        }
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { crate::e2ee::start(&api, &user_id) })
+                .await;
+            if let Err(e) = &result {
+                log::warn!("E2EE device did not start: {e}");
+            }
+            // Keys saved earlier open messages even when the server is out of reach.
+            this.update(cx, |this, cx| this.open_locked(cx)).ok();
+        })
+        .detach();
+    }
+
+    /// `e2ee:to_device` or a reconnect: takes the waiting room keys.
+    fn drain_e2ee(&mut self, cx: &mut Context<Self>) {
+        if Self::preview() || self.user.is_none() {
+            return;
+        }
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { crate::e2ee::drain(&api) })
+                .await;
+            match result {
+                Ok(0) => {}
+                Ok(_) => {
+                    this.update(cx, |this, cx| this.open_locked(cx)).ok();
+                }
+                Err(e) => log::warn!("E2EE inbox: {e}"),
+            }
+        })
+        .detach();
+    }
+
+    /// Opens every stored or shown encrypted message this device now has the room key for, and
+    /// the chat previews that showed them locked.
+    fn open_locked(&mut self, cx: &mut Context<Self>) {
+        let mut opened: Vec<(String, String)> = Vec::new();
+        if let Some(db) = self.db() {
+            for mut m in db.locked_messages().unwrap_or_default() {
+                if crate::e2ee::open_message(&mut m) {
+                    let _ = db.upsert_message(&m);
+                    opened.push((m.chat_id.clone(), m.message_id.clone()));
+                }
+            }
+        }
+        for list in self.messages.values_mut() {
+            for m in list.iter_mut() {
+                if crate::e2ee::open_message(m) {
+                    opened.push((m.chat_id.clone(), m.message_id.clone()));
+                }
+            }
+        }
+        for m in self.pinned.values_mut().flatten() {
+            crate::e2ee::open_message(m);
+        }
+        // Previews still holding an envelope (from the chat list API).
+        let mut chats = Vec::new();
+        for c in self.chats.values_mut() {
+            if let Some(p) = &c.last_message_preview
+                && let Some(text) = crate::e2ee::open_text(&c.chat_id, p)
+            {
+                c.last_message_preview = Some(text);
+                chats.push(c.clone());
+            }
+        }
+        if let Some(db) = self.db()
+            && !chats.is_empty()
+        {
+            let _ = db.upsert_chats(&chats);
+        }
+        // Previews that showed the locked label.
+        for (chat_id, message_id) in &opened {
+            self.refresh_preview(chat_id, message_id);
+        }
+        if !opened.is_empty() || !chats.is_empty() {
+            log::info!("E2EE: opened {} messages", opened.len());
+            cx.notify();
+        }
+    }
+
     /// Local rows first; only an empty cache goes to the API.
     fn load_messages(&mut self, chat_id: &str, cx: &mut Context<Self>) {
         self.messages_has_more = true;
@@ -1780,6 +1877,7 @@ impl Store {
                                 if m.chat_id.is_empty() {
                                     m.chat_id = id.clone();
                                 }
+                                crate::e2ee::open_message(&mut m);
                                 m
                             })
                             .collect();
@@ -1848,6 +1946,7 @@ impl Store {
                         if m.chat_id.is_empty() {
                             m.chat_id = chat.clone();
                         }
+                        crate::e2ee::open_message(&mut m);
                         if let Some(db) = this.db() {
                             let _ = db.upsert_message(&m);
                         }
@@ -1999,6 +2098,16 @@ impl Store {
     }
 
     fn send_request(api: &Api, item: &OutboxItem, mentions: &[String]) -> Result<Value, ApiError> {
+        let text = item.content.as_deref().unwrap_or("");
+        // E2EE rooms (when sending encrypted is on): never fall back to plain text on failure.
+        if let Some(envelope) = crate::e2ee::seal(api, &item.chat_id, text)? {
+            return api.send_encrypted(
+                &item.chat_id,
+                &envelope,
+                item.reply_to.as_deref(),
+                &item.client_temp_id,
+            );
+        }
         api.send_text(
             &item.chat_id,
             item.content.as_deref().unwrap_or(""),
@@ -2317,6 +2426,7 @@ impl Store {
                         if m.chat_id.is_empty() {
                             m.chat_id = chat.clone();
                         }
+                        crate::e2ee::open_message(&mut m);
                         if let Some(db) = this.db() {
                             let _ = db.upsert_message(&m);
                         }
@@ -2375,6 +2485,8 @@ impl Store {
                 self.connection = state;
                 if reconnected {
                     self.flush_outbox(cx);
+                    // Room keys may have arrived while the socket was down.
+                    self.drain_e2ee(cx);
                 }
                 cx.notify();
             }
@@ -2418,6 +2530,8 @@ impl Store {
             | "file"
             | "video"
             | "location" => self.on_new_message(data, cx),
+            // Room keys wait in this device's E2EE inbox.
+            "e2ee:to_device" => self.drain_e2ee(cx),
             "typing" | "chat.typing.updated" | "chat_status" => {
                 let who = str_of("user_id")
                     .or_else(|| str_of("sender_id"))
@@ -2497,6 +2611,7 @@ impl Store {
                     return;
                 };
                 let chat = self.chat_or_lookup(&chat_id, &id);
+                let content = crate::e2ee::open_text(&chat, &content).unwrap_or(content);
                 self.update_message(&chat, &id, |m| m.apply_edit(&content));
                 self.refresh_preview(&chat, &id);
                 cx.notify();
@@ -2833,6 +2948,7 @@ fn pinned_from(v: &Value, chat_id: &str) -> Option<Message> {
     if m.chat_id.is_empty() {
         m.chat_id = chat_id.to_string();
     }
+    crate::e2ee::open_message(&mut m);
     Some(m)
 }
 

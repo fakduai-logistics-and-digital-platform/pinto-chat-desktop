@@ -29,6 +29,11 @@ log = "0.4"
 # New-message chime, synthesized in code (no decoders needed).
 rodio = { version = "0.19", default-features = false }
 env_logger = "0.11"
+# E2EE (src/e2ee): the same Olm/Megolm core as the mobile app's pinto-e2ee crate.
+vodozemac = "0.11.2"
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+getrandom = "0.4"
+thiserror = "2"
 
 # System tray (macOS menu bar, Windows notification area). Linux would need GTK.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]

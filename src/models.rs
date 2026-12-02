@@ -5,8 +5,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Label shown instead of an end-to-end encrypted message. This app has no
-/// E2EE keys, so it cannot read them; the phone can.
+/// Label shown instead of an end-to-end encrypted message this device cannot
+/// open (`crate::e2ee`): sent before it registered, or its room key has not
+/// arrived yet.
 pub const ENCRYPTED_LABEL: &str = "ข้อความที่เข้ารหัส";
 
 /// A Megolm envelope from the mobile app's E2EE (`{"alg":"pinto.megolm.v1",...}`).
@@ -237,7 +238,8 @@ impl Chat {
             last_message_id: s(v, "last_message_id")
                 .or_else(|| path(v, &["last_message", "message_id"])),
             last_message_preview: s(v, "last_message_preview")
-                .or_else(|| path(v, &["last_message", "content"])),
+                .or_else(|| path(v, &["last_message", "content"]))
+                .map(|p| crate::e2ee::open_text(&chat_id, &p).unwrap_or(p)),
             last_message_at: s(v, "last_message_at")
                 .or_else(|| path(v, &["last_message", "created_at"]))
                 .or_else(|| Some(updated_at.clone())),
@@ -393,7 +395,7 @@ impl Message {
             .get("read_by")
             .and_then(Value::as_array)
             .is_some_and(|list| list.iter().any(|r| s(r, "user_id") != sender_id));
-        Self {
+        let mut m = Self {
             message_id: s(raw, "message_id")
                 .or_else(|| s(raw, "id"))
                 .unwrap_or_else(new_id),
@@ -424,7 +426,10 @@ impl Message {
                 .map(|t| normalize_time(&t))
                 .unwrap_or_else(|| now.clone()),
             updated_at: now,
-        }
+        };
+        // An `encrypted` message opens here when this device holds its room key.
+        crate::e2ee::open_message(&mut m);
+        m
     }
 
     /// `createTempMessage`: the optimistic row shown while a send is in flight.
@@ -607,6 +612,12 @@ impl Message {
     pub fn encrypted(&self) -> bool {
         is_encrypted_envelope(self.text())
             || self.raw().get("message_type").and_then(Value::as_str) == Some("encrypted")
+    }
+
+    /// Was end-to-end encrypted and opened on this device (`e2ee::open_message`).
+    /// The server only holds the envelope, so it cannot be edited or forwarded.
+    pub fn e2ee(&self) -> bool {
+        b(&self.raw(), "e2ee")
     }
 
     /// Where an image message's picture is. GIFs from the phone carry no

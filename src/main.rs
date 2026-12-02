@@ -5,6 +5,7 @@
 
 mod api;
 mod db;
+mod e2ee;
 mod env;
 mod format;
 mod models;

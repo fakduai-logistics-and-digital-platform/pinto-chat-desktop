@@ -280,6 +280,17 @@ impl Db {
         Ok(())
     }
 
+    /// Messages still holding an E2EE envelope, newest first, to open once room keys arrive.
+    pub fn locked_messages(&self) -> Result<Vec<Message>> {
+        let rows: Vec<Message> = self.with(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {MESSAGE_COLS} FROM messages WHERE is_deleted = 0 AND content LIKE '%pinto.megolm%' ORDER BY created_at DESC LIMIT 2000"
+            ))?;
+            stmt.query_map([], message_row)?.collect()
+        })?;
+        Ok(rows.into_iter().filter(Message::encrypted).collect())
+    }
+
     /// Every visible message in a chat, oldest first (export, media panel).
     pub fn all_messages(&self, chat_id: &str) -> Result<Vec<Message>> {
         self.with(|c| {
@@ -502,6 +513,21 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].message_id, "server-1");
         assert_eq!(got[0].status, MessageStatus::Sent);
+    }
+
+    #[test]
+    fn locked_messages_are_only_envelopes() {
+        let db = Db::in_memory().unwrap();
+        let env = r#"{"alg":"pinto.megolm.v1","sender_key":"a","session_id":"s","ciphertext":"c"}"#;
+        for (id, content) in [("m1", env), ("m2", "about pinto.megolm"), ("m3", "hi")] {
+            let m = Message::from_value(
+                &json!({"message_id": id, "chat_id": "c1", "content": content}),
+            );
+            db.upsert_message(&m).unwrap();
+        }
+        let locked = db.locked_messages().unwrap();
+        assert_eq!(locked.len(), 1);
+        assert_eq!(locked[0].message_id, "m1");
     }
 
     #[test]

@@ -127,6 +127,8 @@ Remote avatars and image messages are fetched by `Store::image(url, cx)` (bytes 
 
 **Attachments and images**: pasting (⌘V / Ctrl+V) an image or copied files, dropping files on the conversation, or the paperclip all queue files above the composer as thumbnails (`RoomView::pending`); Enter or send uploads them. Pasted images are written to `$TMPDIR/pinto-chat-paste/` first. Clicking an image opens `ui/viewer.rs`, one reused window with the picture, a strip of every image in the chat, arrow keys, copy and save. Image bubbles are sized from `media.width/height` or the file header (`store::image_dims`); GIFs from the phone carry their URL in `content` (`Message::image_url`).
 
+**End-to-end encryption** (`src/e2ee/`, a port of the phone's `lib/shared/e2ee`): `device.rs` is the phone's `pinto-e2ee` crate (vodozemac Olm + Megolm) vendored as is; keep the two in step. On sign-in `e2ee::start` registers this install as a device of the user (`POST /v1/chat/e2ee/devices`, one-time keys topped up to 50) and reads its inbox (`GET /v1/chat/e2ee/to-device`); the WS event `e2ee:to_device` and each reconnect read it again, then `Store::open_locked` opens every stored message it now can and fixes the previews. `Message::from_value` and `Chat::from_value` open envelopes (`{"alg":"pinto.megolm.v1",...}`) as they are read, so SQLite holds the text; an opened message carries `e2ee: true` in `raw_json` (`Message::e2ee`) and cannot be edited or forwarded. Device state: `<data dir>/e2ee/<user id>.json` (sealed) + `<user id>.key`. Sending encrypted is opt-in like the phone's `E2EE_ENABLED`: with `PINTO_E2EE_ENABLED=true`, text sends in an E2EE room (detail `e2ee`, else no bot member) share this device's room key with every member device (`/keys`, `/keys/claim`, `/to-device`) and post `message_type: encrypted`; a failure fails the send rather than falling back to plain text.
+
 **Sound**: `src/sound.rs` (rodio) plays a synthesized chime with each new-message notification, at most once per 1.2 s; `settings.sound_enabled` turns it off.
 
 **Debug realtime**: run with `RUST_LOG=debug cargo run`; socket errors log from `realtime.rs`.
@@ -135,7 +137,8 @@ Remote avatars and image messages are fetched by `Store::image(url, cx)` (bytes 
 
 - Thai line breaking only at spaces (no ICU4X Thai segmenter in this build).
 - Composer is single-line (Enter sends).
-- E2EE messages show a locked label: this app has no keys to decrypt them.
+- E2EE: a message sent before this install registered as a device stays locked ("ข้อความที่เข้ารหัส"): its room key never reached it. The phone forwards older keys to a new device of the same user when it next starts; otherwise only the sender re-sharing the key opens it. A new message can show locked for a moment (and its notification says so) until the inbox read that follows `e2ee:to_device` finishes.
+- E2EE keys are sealed with a key file next to them, not the OS keychain; decrypted text is stored in SQLite as plain text.
 - macOS system notifications only work from an `.app` bundle (`UserNotifications` is off under `cargo run`). Use `scripts/dev-app.sh` to run the debug build as `Pinto Chat Dev.app`; the first notification asks for permission.
 - No sync conflict resolution (last write wins), no encryption at rest, no message search.
 - Local-only (this device, no sync): wallpaper, media/files/links panel, chat export, "delete for me".

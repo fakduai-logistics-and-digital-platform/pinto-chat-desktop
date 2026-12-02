@@ -1516,7 +1516,7 @@ impl RoomView {
             can_edit,
             can_unsend: own && sent && !unsent,
             // Encrypted rows cannot be forwarded, as on the phone.
-            can_forward: sent && !unsent && !m.encrypted(),
+            can_forward: sent && !unsent && !m.encrypted() && !m.e2ee(),
         };
         let reactions = m.reactions();
         let readers = m.read_by_others().len();

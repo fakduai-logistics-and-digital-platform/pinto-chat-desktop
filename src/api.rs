@@ -61,27 +61,27 @@ pub struct ChatPage {
     pub chats: Vec<Chat>,
 }
 
-enum Body {
+pub(crate) enum Body {
     Empty,
     Json(Value),
     Multipart { boundary: String, bytes: Vec<u8> },
 }
 
 /// `multipart/form-data` encoder for the message endpoints.
-struct Form {
+pub(crate) struct Form {
     boundary: String,
     bytes: Vec<u8>,
 }
 
 impl Form {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             boundary: format!("----pinto{}", uuid::Uuid::new_v4().simple()),
             bytes: Vec::new(),
         }
     }
 
-    fn text(mut self, name: &str, value: &str) -> Self {
+    pub(crate) fn text(mut self, name: &str, value: &str) -> Self {
         self.bytes.extend_from_slice(
             format!(
                 "--{}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n",
@@ -92,7 +92,7 @@ impl Form {
         self
     }
 
-    fn opt(self, name: &str, value: Option<&str>) -> Self {
+    pub(crate) fn opt(self, name: &str, value: Option<&str>) -> Self {
         match value {
             Some(v) => self.text(name, v),
             None => self,
@@ -113,7 +113,7 @@ impl Form {
         self
     }
 
-    fn finish(mut self) -> Body {
+    pub(crate) fn finish(mut self) -> Body {
         self.bytes
             .extend_from_slice(format!("--{}--\r\n", self.boundary).as_bytes());
         Body::Multipart {
@@ -271,7 +271,7 @@ impl Api {
     }
 
     /// Request with one refresh-and-retry on 401.
-    fn request(&self, method: &str, path: &str, body: Body) -> ApiResult<Value> {
+    pub(crate) fn request(&self, method: &str, path: &str, body: Body) -> ApiResult<Value> {
         let url = self.url(path);
         let sent_with = self.access.read().unwrap().clone();
         let first = Self::finish(self.call(method, &url, &body));
